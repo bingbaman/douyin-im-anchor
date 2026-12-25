@@ -33,6 +33,7 @@
   function queryMessageLists() {
     const fast = document.getElementsByClassName(LIST_CLASS);
     if (fast.length > 0) return fast;
+    if (activeControllers.size > 0) return fast;
     return document.querySelectorAll(LIST_FALLBACK_SELECTOR);
   }
 
@@ -1173,6 +1174,12 @@
         }
       };
 
+      const onWindowBlurOrCancel = () => {
+        if (this.isDraggingScrollbar) {
+          this.isDraggingScrollbar = false;
+        }
+      };
+
       const onContextMenuOnList = (e) => {
         if (this.isInsideOurUi(e.target)) return;
         const msgEl = e.target && e.target.closest ? e.target.closest('[data-message-id]') : null;
@@ -1197,7 +1204,12 @@
         if (e.target && e.target.closest && e.target.closest('[data-message-id]')) return;
         const txt = (e.target?.innerText || e.target?.closest?.('button, div')?.innerText || '').trim();
         if (/回到底部|新消息|条未读/.test(txt)) {
+          if (getDistFromBottom(list) >= 90) {
+            this.captureBeforeJumpToBottom();
+          }
           this.lastUserBottomIntentTs = Date.now();
+          this.lastStableDist = 0;
+          this.lastStableAnchor = null;
         }
       };
 
@@ -1298,6 +1310,8 @@
       list.addEventListener('keydown', onKeyDownOnList, true);
       list.addEventListener('scroll', onScroll, { passive: true });
       window.addEventListener('pointerup', onWindowPointerUp, true);
+      window.addEventListener('pointercancel', onWindowBlurOrCancel, true);
+      window.addEventListener('blur', onWindowBlurOrCancel);
       if (wrapper) {
         wrapper.addEventListener('pointerdown', onWrapperPointerDown, true);
       }
@@ -1317,6 +1331,8 @@
         list.removeEventListener('keydown', onKeyDownOnList, true);
         list.removeEventListener('scroll', onScroll);
         window.removeEventListener('pointerup', onWindowPointerUp, true);
+        window.removeEventListener('pointercancel', onWindowBlurOrCancel, true);
+        window.removeEventListener('blur', onWindowBlurOrCancel);
         if (wrapper) {
           wrapper.removeEventListener('pointerdown', onWrapperPointerDown, true);
         }
@@ -1417,7 +1433,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '1.2.1',
+    version: '1.2.2',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
     getPrimaryList: getPrimaryMessageList,

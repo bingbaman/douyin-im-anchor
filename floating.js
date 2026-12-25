@@ -598,6 +598,12 @@
           this.refreshOpacityState(340);
         }
       }, true);
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this.ctxMenuEl) {
+          this.closeContextMenu();
+        }
+      }, true);
     }
 
     syncDimButton() {
@@ -668,6 +674,8 @@
         const origLeft = rect.left;
         const origTop = rect.top;
         let moved = false;
+        let finished = false;
+        try { header.setPointerCapture?.(e.pointerId); } catch (_) {}
 
         const onMove = (ev) => {
           const dx = ev.clientX - startX;
@@ -689,13 +697,17 @@
         };
 
         const onUp = () => {
+          if (finished) return;
+          finished = true;
+          try { header.releasePointerCapture?.(e.pointerId); } catch (_) {}
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          window.removeEventListener('blur', onUp);
           this.isDraggingOrResizing = false;
           win.classList.remove('is-dragging');
           this.cachedWinRect = win.getBoundingClientRect();
           if (moved) {
-            // Release sticky click-focus after drag so moving mouse away dims naturally
             this.isPointerActive = false;
             saveFloatState(this.state);
             this.refreshOpacityState(420);
@@ -706,6 +718,8 @@
 
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+        window.addEventListener('blur', onUp);
       });
 
       // 8-direction resize handles
@@ -727,6 +741,8 @@
           const maxW = Math.min(MAX_W, window.innerWidth - 20);
 
           this.isDraggingOrResizing = true;
+          let finished = false;
+          try { handle.setPointerCapture?.(e.pointerId); } catch (_) {}
           win.classList.add('is-resizing');
           win.style.left = `${Math.round(origLeft)}px`;
           win.style.top = `${Math.round(origTop)}px`;
@@ -784,8 +800,13 @@
           };
 
           const onUp = () => {
+            if (finished) return;
+            finished = true;
+            try { handle.releasePointerCapture?.(e.pointerId); } catch (_) {}
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            window.removeEventListener('blur', onUp);
             this.isDraggingOrResizing = false;
             this.isPointerActive = false;
             win.classList.remove('is-resizing');
@@ -796,6 +817,8 @@
 
           window.addEventListener('pointermove', onMove);
           window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+          window.addEventListener('blur', onUp);
         });
       }
     }
@@ -1087,6 +1110,16 @@
           }
         }, true);
 
+        pip.document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && this.ctxMenuEl) {
+            this.closeContextMenu();
+          }
+        }, true);
+
+        pip.addEventListener('resize', () => {
+          this._updateTiers?.(pip.innerWidth, pip.innerHeight);
+        });
+
         this.state.collapsed = false;
         this.el.win.classList.remove('is-collapsed', 'is-dimmed');
         this.el.win.classList.add('is-pip');
@@ -1171,9 +1204,14 @@
       const convId = internals?.convId || 'default';
       if (!Array.isArray(rows) || rows.length === 0) return;
 
-      // Zero-allocation fast path: check convId + rows.length + syProps.version + last row id/recall
+      // Zero-allocation fast path: includes recall count across visible tail so recalling any recent message updates immediately
       const lastRaw = rows[rows.length - 1];
-      const fastKey = `${convId}|${rows.length}|${syProps.version || ''}|${lastRaw?.clientId || ''}|${lastRaw?.message?.isRecalled ? 1 : 0}`;
+      let fastRecallCount = 0;
+      const tailScanStart = Math.max(0, rows.length - MAX_RENDER_MESSAGES - 20);
+      for (let i = tailScanStart; i < rows.length; i++) {
+        if (rows[i]?.message?.isRecalled) fastRecallCount++;
+      }
+      const fastKey = `${convId}|${rows.length}|${syProps.version || ''}|${lastRaw?.clientId || ''}|${fastRecallCount}`;
       if (!forceScroll && fastKey === this.lastFastKey) return;
       this.lastFastKey = fastKey;
 
@@ -1511,6 +1549,15 @@
       const { editorObj, sendBtn: nativeSendBtn, getReferencedMsg, setReferencedMsg } = findChatInputControls();
       if (!editorObj || !nativeSendBtn) {
         this.showMiniToast('请先在右侧打开好友聊天框');
+        return;
+      }
+
+      // Guard against sending a reply meant for friend A into friend B during a rapid conversation switch
+      const liveList = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
+      const liveConvId = liveList ? API.getInternals(liveList)?.convId : null;
+      if (this.lastConvId && liveConvId && liveConvId !== this.lastConvId) {
+        this.pollOnce(true, false);
+        this.showMiniToast('好友会话已切换，请确认后再发送');
         return;
       }
 
