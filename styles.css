@@ -402,9 +402,7 @@
     transform 0.38s var(--dy-spring),
     box-shadow 0.32s var(--dy-expo),
     border-color 0.28s ease,
-    border-radius 0.32s var(--dy-expo),
-    filter 0.34s var(--dy-expo);
-  will-change: opacity, transform;
+    border-radius 0.32s var(--dy-expo);
 }
 
 /* Cursor-tracking specular glass glow overlay */
@@ -470,7 +468,6 @@
   transform: translate3d(0, 0, 0) scale(0.99);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
   border-color: rgba(255, 255, 255, 0.08);
-  filter: saturate(0.86);
 }
 
 /* Gentle wake glow when new message arrives while dimmed */
@@ -479,7 +476,6 @@
   transform: translate3d(0, 0, 0) scale(1);
   border-color: rgba(254, 44, 85, 0.52);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.46), 0 0 22px rgba(254, 44, 85, 0.2);
-  filter: saturate(1.05);
 }
 
 .dy-im-float-win:hover,

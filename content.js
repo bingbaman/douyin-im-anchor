@@ -6,12 +6,17 @@
   const STORAGE_SETTINGS_KEY = 'dy_im_anchor_settings_v1';
   const STORAGE_ANCHORS_KEY = 'dy_im_anchor_store_v1';
   const MAX_STORED_CONVS = 60;
-  const LIST_SELECTOR = '.messageMessageListlist, [class*="messageMessageListlist"]';
+  const LIST_CLASS = 'messageMessageListlist';
+  const LIST_FALLBACK_SELECTOR = '[class*="messageMessageListlist"]';
   const WRAPPER_SELECTOR = '.messageMessageListwrapper, [class*="messageMessageListwrapper"]';
 
   const origScrollTo = Element.prototype.scrollTo;
   const origScroll = Element.prototype.scroll;
   const scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+
+  // Cache React's per-session internal fiber key prefix (same across the whole page lifetime)
+  let cachedFiberKey = '';
+  const reverseCache = new WeakMap();
 
   function rawGetScrollTop(el) {
     return scrollTopDesc && scrollTopDesc.get ? scrollTopDesc.get.call(el) : el.scrollTop;
@@ -23,6 +28,18 @@
     } else {
       el.scrollTop = val;
     }
+  }
+
+  function queryMessageLists() {
+    const fast = document.getElementsByClassName(LIST_CLASS);
+    if (fast.length > 0) return fast;
+    return document.querySelectorAll(LIST_FALLBACK_SELECTOR);
+  }
+
+  function getPrimaryMessageList() {
+    const fast = document.getElementsByClassName(LIST_CLASS);
+    if (fast.length > 0) return fast[0];
+    return document.querySelector(LIST_FALLBACK_SELECTOR);
   }
 
   function loadSettings() {
@@ -74,8 +91,13 @@
   function getReactFiber(el) {
     if (!el) return null;
     try {
+      if (cachedFiberKey && cachedFiberKey in el) return el[cachedFiberKey];
       const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-      return key ? el[key] : null;
+      if (key) {
+        cachedFiberKey = key;
+        return el[key];
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -87,6 +109,7 @@
       syProps: null,
       vl: null,
     };
+    if (!list) return result;
     try {
       let f = getReactFiber(list);
       for (let i = 0; i < 16 && f; i++, f = f.return) {
@@ -116,6 +139,7 @@
             steps++;
           }
         }
+        if (result.syProps && result.convId && result.vl) break;
       }
     } catch (_) {}
 
@@ -128,12 +152,17 @@
     return result;
   }
 
-  function isReverseList(list) {
-    try {
-      return getComputedStyle(list).flexDirection === 'column-reverse';
-    } catch (_) {
-      return true;
+  // Cached per-element check to avoid getComputedStyle() layout/style recalcs on every scroll frame
+  function isReverseList(list, forceRefresh = false) {
+    if (!forceRefresh && reverseCache.has(list)) {
+      return reverseCache.get(list);
     }
+    let val = true;
+    try {
+      val = getComputedStyle(list).flexDirection === 'column-reverse';
+    } catch (_) {}
+    reverseCache.set(list, val);
+    return val;
   }
 
   function getDistFromBottom(list) {
@@ -227,38 +256,47 @@
   function pickViewportAnchorElement(list) {
     const listRect = list.getBoundingClientRect();
     if (listRect.height <= 0) return null;
-    const nodes = Array.from(list.querySelectorAll('[data-message-id]'));
+    const nodes = list.querySelectorAll('[data-message-id]');
     const visible = [];
-    for (const el of nodes) {
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
       const id = el.dataset.messageId || '';
       if (!id) continue;
       const r = el.getBoundingClientRect();
       if (r.height <= 0) continue;
       if (r.bottom > listRect.top + 8 && r.top < listRect.bottom - 8) {
-        visible.push({ el, r, isNotice: id.startsWith('notice-') });
+        visible.push({ el, top: r.top, isNotice: id.startsWith('notice-') });
       }
     }
     if (!visible.length) return null;
     const preferred = visible.filter((v) => !v.isNotice);
     const pool = preferred.length ? preferred : visible;
     const targetY = listRect.top + Math.min(180, listRect.height * 0.32);
-    pool.sort((a, b) => Math.abs(a.r.top - targetY) - Math.abs(b.r.top - targetY));
-    return pool[0].el;
+    let best = pool[0];
+    let bestDiff = Math.abs(best.top - targetY);
+    for (let i = 1; i < pool.length; i++) {
+      const diff = Math.abs(pool[i].top - targetY);
+      if (diff < bestDiff) {
+        best = pool[i];
+        bestDiff = diff;
+      }
+    }
+    return best.el;
   }
 
   function findMessageElementInDom(list, anchor) {
     if (!anchor) return null;
-    const nodes = list.querySelectorAll('[data-message-id]');
     if (anchor.clientId) {
-      for (const el of nodes) {
-        if (el.dataset.messageId === anchor.clientId) return el;
+      const nodes = list.querySelectorAll('[data-message-id]');
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i].dataset.messageId === anchor.clientId) return nodes[i];
       }
     }
     if (anchor.serverId) {
       const serverNodes = list.querySelectorAll('[data-message-server-id]');
-      for (const el of serverNodes) {
-        if (el.dataset.messageServerId === anchor.serverId) {
-          return el.closest('[data-message-id]') || el;
+      for (let i = 0; i < serverNodes.length; i++) {
+        if (serverNodes[i].dataset.messageServerId === anchor.serverId) {
+          return serverNodes[i].closest('[data-message-id]') || serverNodes[i];
         }
       }
     }
@@ -319,6 +357,7 @@
     constructor(list) {
       this.list = list;
       this.wrapper = list.closest(WRAPPER_SELECTOR) || list.parentElement;
+      isReverseList(list, true);
       this.convId = getInternals(list).convId;
       this.bypassDepth = 0;
       this.isSyntheticWheel = false;
@@ -337,16 +376,46 @@
       this.isRestoring = false;
       this.toastTimer = null;
       this.scrollDebounceTimer = null;
+      this.detachGcTimer = null;
       this.uiSyncRaf = 0;
       this.reparentCheckRaf = 0;
       this.resizeObserver = null;
       this.destroyed = false;
+
+      // Diff cache for syncUiNow() so scrolling performs zero redundant DOM writes
+      this._uiCache = {
+        lockEnabled: null,
+        isPinned: null,
+        isFloatOpen: null,
+        showDown: null,
+        showReturn: null,
+        returnLabel: null,
+        returnSub: null,
+      };
 
       activeControllers.add(this);
       this.patchScrollMethods();
       this.mountUI();
       this.bindEvents();
       this.scheduleUiSync();
+    }
+
+    scheduleDetachCheck() {
+      if (this.destroyed || this.detachGcTimer) return;
+      // Grace period (2s) so temporary DOM reparenting (~25ms–1200ms) never destroys the controller
+      this.detachGcTimer = setTimeout(() => {
+        this.detachGcTimer = null;
+        if (!this.destroyed && !this.list.isConnected) {
+          this.destroy();
+        }
+      }, 2200);
+    }
+
+    cancelDetachCheck() {
+      if (this.detachGcTimer) {
+        clearTimeout(this.detachGcTimer);
+        this.detachGcTimer = null;
+      }
     }
 
     getAnchor() {
@@ -543,7 +612,6 @@
 
     jumpToBottomByUser() {
       this.cancelOngoingAnimations();
-      // Preserve current position before jumping to bottom so one-click return works immediately
       const existing = this.getAnchor();
       if (getDistFromBottom(this.list) >= 90 && (!existing || !existing.pinned)) {
         const focal = pickViewportAnchorElement(this.list);
@@ -568,6 +636,7 @@
 
     handleSilentReset(reason) {
       if (this.destroyed || !this.list.isConnected) return;
+      this.cancelDetachCheck();
       if (this.bypassDepth > 0 || this.isRestoring) return;
       if (Date.now() - this.lastUserBottomIntentTs < 650) return;
 
@@ -581,7 +650,11 @@
       }
 
       const targetDist = this.lastStableDist;
-      const targetAnchor = this.lastStableAnchor || this.getAnchor();
+      const candidateAnchor = this.lastStableAnchor || this.getAnchor();
+      const targetAnchor =
+        candidateAnchor && Math.abs((candidateAnchor.distFromBottom || 0) - targetDist) <= 120
+          ? candidateAnchor
+          : null;
 
       // Synchronously restore scrollTop before browser paints to eliminate bottom flash
       this.withBypass(() => {
@@ -714,7 +787,6 @@
       };
 
       try {
-        // Phase 1: Already mounted in DOM
         let el = findMessageElementInDom(list, anchor);
         if (el) {
           await alignElement(el);
@@ -722,7 +794,6 @@
           return;
         }
 
-        // Phase 2: Virtualized out of DOM, reveal via Douyin virtual list
         if (tryRevealFromReact()) {
           for (let i = 0; i < 16; i++) {
             if (cancelled || this.destroyed) return;
@@ -736,8 +807,7 @@
           }
         }
 
-        // Phase 3: Not yet in loaded rows (e.g. after page reload or history reset) — jump by saved offset & trigger older history loading
-        this.updateReturnButtonLabel('翻找历史锚点中…');
+        if (!silent) this.updateReturnButtonLabel('翻找历史锚点中…');
         if (anchor.distFromBottom > 0) {
           this.withBypass(() => {
             rawSetScrollTop(list, scrollTopForDist(list, anchor.distFromBottom));
@@ -793,12 +863,11 @@
           }
         }
 
-        // Final fallback: approximate saved distance
         if (!cancelled && anchor.distFromBottom > 0) {
           this.withBypass(() => {
             rawSetScrollTop(list, scrollTopForDist(list, anchor.distFromBottom));
           });
-          this.showToast('未匹配到原消息，已滚至近似位置');
+          if (!silent) this.showToast('未匹配到原消息，已滚至近似位置');
         }
       } finally {
         if (!cancelled) {
@@ -811,10 +880,8 @@
 
     mountUI() {
       if (!this.wrapper) return;
-      // Remove any stale UI inside this wrapper
       this.wrapper.querySelectorAll('.dy-im-anchor-toolbar, .dy-im-anchor-return-wrap, .dy-im-anchor-toast').forEach((n) => n.remove());
 
-      // Top-right mini toolbar
       const toolbar = document.createElement('div');
       toolbar.className = 'dy-im-anchor-toolbar';
 
@@ -842,11 +909,10 @@
       floatBtn.type = 'button';
       floatBtn.className = 'dy-im-anchor-btn';
       floatBtn.title = '打开/关闭独立悬浮窗（始终显示最新消息并可直接回复）';
+      floatBtn.append(createSvgIcon('float'), document.createTextNode('悬浮'));
       floatBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (window.__DY_IM_ANCHOR_V1__?.toggleFloating) {
-          window.__DY_IM_ANCHOR_V1__.toggleFloating();
-        }
+        window.__DY_IM_ANCHOR_V1__?.toggleFloating?.();
       });
 
       const downBtn = document.createElement('button');
@@ -859,12 +925,8 @@
         this.jumpToBottomByUser();
       });
 
-      toolbar.appendChild(lockBtn);
-      toolbar.appendChild(pinBtn);
-      toolbar.appendChild(floatBtn);
-      toolbar.appendChild(downBtn);
+      toolbar.append(lockBtn, pinBtn, floatBtn, downBtn);
 
-      // Bottom-center one-click return pill
       const returnWrap = document.createElement('div');
       returnWrap.className = 'dy-im-anchor-return-wrap';
 
@@ -877,9 +939,7 @@
       returnLabel.textContent = '回到上次位置';
       const returnSub = document.createElement('span');
       returnSub.className = 'dy-im-anchor-return-sub';
-      returnMain.appendChild(returnIcon);
-      returnMain.appendChild(returnLabel);
-      returnMain.appendChild(returnSub);
+      returnMain.append(returnIcon, returnLabel, returnSub);
 
       returnMain.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -904,22 +964,17 @@
         this.setAnchor(null);
       });
 
-      returnWrap.appendChild(returnMain);
-      returnWrap.appendChild(returnClose);
+      returnWrap.append(returnMain, returnClose);
 
-      // Toast
       const toast = document.createElement('div');
       toast.className = 'dy-im-anchor-toast';
       const toastText = document.createElement('span');
       const toastAction = document.createElement('button');
       toastAction.type = 'button';
       toastAction.className = 'dy-im-anchor-toast-action';
-      toast.appendChild(toastText);
-      toast.appendChild(toastAction);
+      toast.append(toastText, toastAction);
 
-      this.wrapper.appendChild(toolbar);
-      this.wrapper.appendChild(returnWrap);
-      this.wrapper.appendChild(toast);
+      this.wrapper.append(toolbar, returnWrap, toast);
 
       this.ui = {
         toolbar,
@@ -967,6 +1022,7 @@
 
     updateReturnButtonLabel(text) {
       if (this.ui && this.ui.returnLabel) {
+        this._uiCache.returnLabel = text;
         this.ui.returnLabel.textContent = text;
       }
     }
@@ -994,10 +1050,9 @@
     }
 
     syncAllToolbars() {
-      document.querySelectorAll(LIST_SELECTOR).forEach((el) => {
-        const ctrl = attachedLists.get(el);
-        if (ctrl) ctrl.scheduleUiSync();
-      });
+      for (const ctrl of activeControllers) {
+        if (!ctrl.destroyed) ctrl.scheduleUiSync();
+      }
     }
 
     scheduleUiSync() {
@@ -1008,51 +1063,67 @@
       });
     }
 
+    // Diff-guarded UI update: performs zero DOM mutations during smooth scrolling when state is unchanged
     syncUiNow() {
-      if (!this.ui || this.destroyed) return;
+      if (!this.ui || this.destroyed || !this.list.isConnected) return;
       const anchor = this.getAnchor();
       const dist = getDistFromBottom(this.list);
+      const cache = this._uiCache;
 
-      // Lock toggle button
-      this.ui.lockBtn.classList.toggle('is-on', settings.lockEnabled);
-      this.ui.lockBtn.replaceChildren(
-        createSvgIcon(settings.lockEnabled ? 'lock' : 'unlock'),
-        document.createTextNode(settings.lockEnabled ? '防跳底' : '已暂停')
-      );
-      this.ui.lockBtn.title = settings.lockEnabled
-        ? '防跳底已开启：转发或回复消息时自动保持当前位置（点击暂停）'
-        : '防跳底已暂停：点击重新开启';
+      if (cache.lockEnabled !== settings.lockEnabled) {
+        cache.lockEnabled = settings.lockEnabled;
+        this.ui.lockBtn.classList.toggle('is-on', settings.lockEnabled);
+        this.ui.lockBtn.replaceChildren(
+          createSvgIcon(settings.lockEnabled ? 'lock' : 'unlock'),
+          document.createTextNode(settings.lockEnabled ? '防跳底' : '已暂停')
+        );
+        this.ui.lockBtn.title = settings.lockEnabled
+          ? '防跳底已开启：转发或回复消息时自动保持当前位置（点击暂停）'
+          : '防跳底已暂停：点击重新开启';
+      }
 
-      // Pin button
       const isPinned = !!(anchor && anchor.pinned);
-      this.ui.pinBtn.classList.toggle('is-pinned', isPinned);
-      this.ui.pinBtn.replaceChildren(
-        createSvgIcon('pin'),
-        document.createTextNode(isPinned ? '已钉住' : '钉锚点')
-      );
+      if (cache.isPinned !== isPinned) {
+        cache.isPinned = isPinned;
+        this.ui.pinBtn.classList.toggle('is-pinned', isPinned);
+        this.ui.pinBtn.replaceChildren(
+          createSvgIcon('pin'),
+          document.createTextNode(isPinned ? '已钉住' : '钉锚点')
+        );
+        this.ui.returnWrap.classList.toggle('is-pinned', isPinned);
+      }
 
-      // Floating window toggle button
       const isFloatOpen = !!window.__DY_IM_ANCHOR_V1__?.isFloatingOpen?.();
-      this.ui.floatBtn.classList.toggle('is-on', isFloatOpen);
-      this.ui.floatBtn.replaceChildren(
-        createSvgIcon('float'),
-        document.createTextNode('悬浮')
-      );
+      if (cache.isFloatOpen !== isFloatOpen) {
+        cache.isFloatOpen = isFloatOpen;
+        this.ui.floatBtn.classList.toggle('is-on', isFloatOpen);
+      }
 
-      // Jump-to-bottom helper button only shown when scrolled up
-      this.ui.downBtn.style.display = dist >= 140 ? 'inline-flex' : 'none';
+      const showDown = dist >= 140;
+      if (cache.showDown !== showDown) {
+        cache.showDown = showDown;
+        this.ui.downBtn.style.display = showDown ? 'inline-flex' : 'none';
+      }
 
-      // Bottom-center return pill
       const anchorVisible = anchor ? isAnchorVisibleInViewport(this.list, anchor) : false;
-      const shouldShowReturn = !!(anchor && !anchorVisible && (anchor.pinned || anchor.distFromBottom >= 60 || dist <= 40));
-
-      this.ui.returnWrap.classList.toggle('is-visible', shouldShowReturn || this.isRestoring);
-      this.ui.returnWrap.classList.toggle('is-pinned', isPinned);
+      const showReturn = !!(anchor && !anchorVisible && (anchor.pinned || anchor.distFromBottom >= 60 || dist <= 40)) || this.isRestoring;
+      if (cache.showReturn !== showReturn) {
+        cache.showReturn = showReturn;
+        this.ui.returnWrap.classList.toggle('is-visible', showReturn);
+      }
 
       if (anchor && !this.isRestoring) {
-        this.ui.returnLabel.textContent = isPinned ? '回到钉住锚点' : '回到上次位置';
-        this.ui.returnSub.textContent = anchor.preview ? `· ${anchor.preview}` : '';
-        this.ui.returnMain.title = `${isPinned ? '钉住锚点' : '上次阅读位置'}：${anchor.preview || anchor.clientId}`;
+        const nextLabel = isPinned ? '回到钉住锚点' : '回到上次位置';
+        const nextSub = anchor.preview ? `· ${anchor.preview}` : '';
+        if (cache.returnLabel !== nextLabel) {
+          cache.returnLabel = nextLabel;
+          this.ui.returnLabel.textContent = nextLabel;
+        }
+        if (cache.returnSub !== nextSub) {
+          cache.returnSub = nextSub;
+          this.ui.returnSub.textContent = nextSub;
+          this.ui.returnMain.title = `${isPinned ? '钉住锚点' : '上次阅读位置'}：${anchor.preview || anchor.clientId}`;
+        }
       }
     }
 
@@ -1075,7 +1146,6 @@
         if (this.isInsideOurUi(e.target)) return;
         this.cancelOngoingAnimations();
 
-        // Capture exact interacted message (clicking video/comment card or right-clicking to reply)
         const msgEl = e.target && e.target.closest ? e.target.closest('[data-message-id]') : null;
         if (msgEl && list.contains(msgEl)) {
           const dist = getDistFromBottom(list);
@@ -1091,7 +1161,6 @@
             }
           }
         } else {
-          // Clicking scrollbar track or non-message area
           this.isDraggingScrollbar = true;
           this.lastUserScrollGestureTs = Date.now();
         }
@@ -1126,7 +1195,6 @@
       const onWrapperPointerDown = (e) => {
         if (this.isInsideOurUi(e.target)) return;
         if (e.target && e.target.closest && e.target.closest('[data-message-id]')) return;
-        // Clicking Douyin's own "回到底部" / "N条新消息" floating button inside wrapper
         const txt = (e.target?.innerText || e.target?.closest?.('button, div')?.innerText || '').trim();
         if (/回到底部|新消息|条未读/.test(txt)) {
           this.lastUserBottomIntentTs = Date.now();
@@ -1151,8 +1219,9 @@
         const prevDist = Math.max(this.lastKnownDist, this.lastStableDist);
         this.lastKnownDist = currDist;
 
-        const recentUserScroll = Date.now() - this.lastUserScrollGestureTs < 420;
-        const recentBottomIntent = Date.now() - this.lastUserBottomIntentTs < 650;
+        const now = Date.now();
+        const recentUserScroll = now - this.lastUserScrollGestureTs < 420;
+        const recentBottomIntent = now - this.lastUserBottomIntentTs < 650;
 
         if (recentUserScroll || recentBottomIntent) {
           this.lastStableDist = currDist;
@@ -1161,7 +1230,6 @@
           }
         }
 
-        // Fallback detector: sudden programmatic jump from history straight to bottom
         if (
           this.bypassDepth === 0 &&
           !this.isRestoring &&
@@ -1171,8 +1239,8 @@
           !recentBottomIntent
         ) {
           const saved = this.lastStableAnchor || this.getAnchor();
-          if (settings.lockEnabled && saved && Date.now() - this.lastAutoRestoreTs > 1000) {
-            this.lastAutoRestoreTs = Date.now();
+          if (settings.lockEnabled && saved && now - this.lastAutoRestoreTs > 1000) {
+            this.lastAutoRestoreTs = now;
             this.restoreAnchor(saved, { toastText: '已自动回到上次位置' });
             return;
           }
@@ -1180,11 +1248,10 @@
           return;
         }
 
-        // Record reading position only after genuine user scrolling away from bottom
         if (recentUserScroll && currDist >= 110 && this.bypassDepth === 0 && !this.isRestoring) {
           clearTimeout(this.scrollDebounceTimer);
           this.scrollDebounceTimer = setTimeout(() => {
-            if (this.destroyed || this.isRestoring) return;
+            if (this.destroyed || this.isRestoring || !list.isConnected) return;
             const liveDist = getDistFromBottom(list);
             if (liveDist < 110) return;
             this.lastStableDist = liveDist;
@@ -1197,7 +1264,6 @@
               this.scheduleUiSync();
               return;
             }
-            // If user recently interacted with a specific message still in view, keep it as the anchor
             if (
               existing &&
               (existing.source === 'interact' || existing.source === 'reply-menu') &&
@@ -1262,9 +1328,11 @@
     }
 
     destroy() {
+      if (this.destroyed) return;
       this.destroyed = true;
       activeControllers.delete(this);
       this.cancelOngoingAnimations();
+      this.cancelDetachCheck();
       clearTimeout(this.scrollDebounceTimer);
       clearTimeout(this.toastTimer);
       if (this.uiSyncRaf) cancelAnimationFrame(this.uiSyncRaf);
@@ -1279,8 +1347,9 @@
   }
 
   function scanAndAttach() {
-    const lists = document.querySelectorAll(LIST_SELECTOR);
-    for (const list of lists) {
+    const lists = queryMessageLists();
+    for (let i = 0; i < lists.length; i++) {
+      const list = lists[i];
       if (!attachedLists.has(list)) {
         try {
           attachedLists.set(list, new ChatListController(list));
@@ -1289,38 +1358,54 @@
     }
   }
 
-  let scanScheduled = false;
+  // Throttled scan: prevents querySelector churn while Douyin danmaku / timers mutate DOM at 60fps
+  let scanTimer = 0;
   function scheduleScan() {
-    if (scanScheduled) return;
-    scanScheduled = true;
-    requestAnimationFrame(() => {
-      scanScheduled = false;
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = 0;
       scanAndAttach();
-    });
+    }, 220);
   }
 
   const rootObserver = new MutationObserver((mutations) => {
-    // Synchronously catch DOM reparenting of .messageMessageListlist or its portal ancestor
+    let sawStructuralAddition = false;
+
     if (activeControllers.size > 0) {
       for (const ctrl of activeControllers) {
-        if (ctrl.destroyed || !ctrl.list.isConnected) continue;
-        let reparented = false;
-        for (const m of mutations) {
-          for (const n of m.addedNodes) {
-            if (n.nodeType === 1 && (n === ctrl.list || n.contains(ctrl.list))) {
-              reparented = true;
-              break;
+        if (ctrl.destroyed) continue;
+        if (!ctrl.list.isConnected) {
+          ctrl.scheduleDetachCheck();
+          continue;
+        }
+        ctrl.cancelDetachCheck();
+      }
+    }
+
+    for (let i = 0; i < mutations.length; i++) {
+      const added = mutations[i].addedNodes;
+      for (let j = 0; j < added.length; j++) {
+        const n = added[j];
+        if (n.nodeType !== 1) continue;
+        // Skip leaf nodes (danmaku spans, timestamps, counters)
+        if (n.childElementCount === 0 && !n.classList.contains(LIST_CLASS)) continue;
+
+        sawStructuralAddition = true;
+        if (activeControllers.size > 0) {
+          for (const ctrl of activeControllers) {
+            if (!ctrl.destroyed && ctrl.list.isConnected && (n === ctrl.list || n.contains(ctrl.list))) {
+              ctrl.handleSilentReset('reparent');
             }
           }
-          if (reparented) break;
-        }
-        if (reparented) {
-          ctrl.handleSilentReset('reparent');
         }
       }
     }
-    scheduleScan();
+
+    if (sawStructuralAddition) {
+      scheduleScan();
+    }
   });
+
   if (document.body) {
     rootObserver.observe(document.body, { childList: true, subtree: true });
     scanAndAttach();
@@ -1332,16 +1417,20 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '1.2.0',
+    version: '1.2.1',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
+    getPrimaryList: getPrimaryMessageList,
+    getReactFiber,
     getController: () => {
-      const list = document.querySelector(LIST_SELECTOR);
+      const list = getPrimaryMessageList();
       return list ? attachedLists.get(list) || null : null;
     },
-    getInternals: (list) => getInternals(list || document.querySelector(LIST_SELECTOR)),
+    getInternals: (list) => getInternals(list || getPrimaryMessageList()),
     syncAllToolbars: () => {
-      for (const ctrl of activeControllers) ctrl.scheduleUiSync();
+      for (const ctrl of activeControllers) {
+        if (!ctrl.destroyed) ctrl.scheduleUiSync();
+      }
     },
     rescan: scanAndAttach,
   };

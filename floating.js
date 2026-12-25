@@ -7,7 +7,7 @@
 
   const STORAGE_FLOAT_KEY = 'dy_im_anchor_float_v1';
   const MAX_RENDER_MESSAGES = 45;
-  const POLL_MS = 280;
+  const POLL_MS = 300;
   const MIN_W = 216;
   const MAX_W = 640;
   const MIN_H = 230;
@@ -40,14 +40,14 @@
     } catch (_) {}
   }
 
-  function createSvg(type, size = 13) {
+  function createSvg(type, size = 13, doc = document) {
     const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
+    const svg = doc.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('width', String(size));
     svg.setAttribute('height', String(size));
     svg.setAttribute('fill', 'none');
-    const path = document.createElementNS(ns, 'path');
+    const path = doc.createElementNS(ns, 'path');
     path.setAttribute('stroke', 'currentColor');
     path.setAttribute('stroke-width', '1.5');
     path.setAttribute('stroke-linecap', 'round');
@@ -129,8 +129,7 @@
     const meta = { name: '', avatar: '' };
     if (!list) return meta;
     try {
-      const fk = Object.keys(list).find((k) => k.startsWith('__reactFiber$'));
-      let f = fk ? list[fk] : null;
+      let f = API.getReactFiber ? API.getReactFiber(list) : null;
       for (let i = 0; i < 16 && f; i++, f = f.return) {
         const op = f.memoizedProps?.opponentUserProfile;
         if (op) {
@@ -153,17 +152,15 @@
     return meta;
   }
 
-  // Discover editor instance, native send button, and native setReferencedMsg React hook (duck-typed, no hardcoded indices)
   function findChatInputControls() {
-    const editorEl = document.querySelector('.messageEditorinputArea');
-    const sendBtn = document.querySelector('.e2e-send-msg-btn');
+    const editorEl = document.getElementsByClassName('messageEditorinputArea')[0] || document.querySelector('.messageEditorinputArea');
+    const sendBtn = document.getElementsByClassName('e2e-send-msg-btn')[0] || document.querySelector('.e2e-send-msg-btn');
     let editorObj = null;
     let refStateHook = null;
 
     if (editorEl) {
       try {
-        const fk = Object.keys(editorEl).find((k) => k.startsWith('__reactFiber$'));
-        let cur = fk ? editorEl[fk] : null;
+        let cur = API.getReactFiber ? API.getReactFiber(editorEl) : null;
         for (let i = 0; i < 10 && cur; i++, cur = cur.return) {
           if (cur.memoizedProps?.editor && typeof cur.memoizedProps.editor.setText === 'function') {
             editorObj = cur.memoizedProps.editor;
@@ -175,8 +172,7 @@
 
     if (sendBtn) {
       try {
-        const fk = Object.keys(sendBtn).find((k) => k.startsWith('__reactFiber$'));
-        let cur = fk ? sendBtn[fk] : null;
+        let cur = API.getReactFiber ? API.getReactFiber(sendBtn) : null;
         let msgInputFiber = null;
         for (let d = 0; d < 14 && cur; d++, cur = cur.return) {
           let h = cur.memoizedState;
@@ -204,7 +200,6 @@
               seenEditorState = true;
               if (!editorObj) editorObj = ms;
             } else if (seenEditorState && hasDispatch) {
-              // The very next useState after editor is [referencedMessage, setReferencedMsg]
               if (ms === undefined || ms === null || (typeof ms === 'object' && ('clientId' in ms || 'serverId' in ms))) {
                 refStateHook = h;
                 break;
@@ -231,23 +226,32 @@
       this.state = loadFloatState();
       this.pipWin = null;
       this.pollTimer = 0;
+      this.lastFastKey = '';
       this.lastSignature = '';
       this.lastConvId = '';
-      this.lastTailId = '';
-      this.knownClientIds = new Set();
+      this.lastTailKey = '';
+      this.lastRecalledCount = 0;
+      this.lastOpponentName = '';
+      this.lastRenderedTs = 0;
+      this.renderedIds = [];
       this.unreadCount = 0;
       this.sending = false;
       this.userScrolledUp = false;
 
       this.replyTarget = null;
       this.replyTargetName = '';
-      this.engaged = false;
+      this.isHovered = false;
+      this.isPointerActive = false;
+      this.isDraggingOrResizing = false;
       this.dimTimer = 0;
       this.wakeTimer = 0;
       this.miniToastTimer = 0;
       this.ctxMenuEl = null;
       this.ctxTargetRow = null;
       this.resizeObserver = null;
+      this.cachedWinRect = null;
+      this.specularRaf = 0;
+      this.pendingMouse = null;
 
       this.buildDom();
       this.applyGeometry();
@@ -257,6 +261,11 @@
       this.startPollingIfOpen();
 
       window.addEventListener('resize', () => this.clampIntoViewport());
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.state.open) {
+          this.pollOnce(false, false);
+        }
+      });
     }
 
     getHostDoc() {
@@ -353,13 +362,11 @@
       actions.append(collapseBtn, closeBtn);
       header.append(titleGroup, actions);
 
-      // Double-click header to toggle collapse
       header.addEventListener('dblclick', (e) => {
         if (e.target.closest('button') || this.pipWin) return;
         this.setCollapsed(!this.state.collapsed);
       });
 
-      // Mini toast inside floating window
       const miniToast = document.createElement('div');
       miniToast.className = 'dy-im-float-mini-toast';
 
@@ -392,7 +399,7 @@
 
       bodyWrap.append(body, newPill);
 
-      // Smooth collapsible Quote-Reply Bar
+      // Quote-Reply Bar
       const replyWrap = document.createElement('div');
       replyWrap.className = 'dy-im-float-reply-wrap';
       const replyInner = document.createElement('div');
@@ -418,7 +425,7 @@
       replyInner.appendChild(replyBar);
       replyWrap.appendChild(replyInner);
 
-      // Footer (quick reply)
+      // Footer
       const footer = document.createElement('div');
       footer.className = 'dy-im-float-footer';
 
@@ -503,94 +510,103 @@
       this.bindSpecularGlow();
     }
 
+    // rAF-throttled specular glow with cached bounding box (zero layout reads on high-Hz mouse move)
     bindSpecularGlow() {
       const { win } = this.el;
-      win.addEventListener('pointermove', (e) => {
-        const r = win.getBoundingClientRect();
-        win.style.setProperty('--mx', `${Math.round(e.clientX - r.left)}px`);
-        win.style.setProperty('--my', `${Math.round(e.clientY - r.top)}px`);
+      win.addEventListener('pointerenter', () => {
+        this.cachedWinRect = win.getBoundingClientRect();
       }, { passive: true });
+
+      win.addEventListener('pointermove', (e) => {
+        this.pendingMouse = { x: e.clientX, y: e.clientY };
+        if (this.specularRaf) return;
+        this.specularRaf = requestAnimationFrame(() => {
+          this.specularRaf = 0;
+          if (!this.pendingMouse) return;
+          const r = this.cachedWinRect || win.getBoundingClientRect();
+          this.cachedWinRect = r;
+          win.style.setProperty('--mx', `${Math.round(this.pendingMouse.x - r.left)}px`);
+          win.style.setProperty('--my', `${Math.round(this.pendingMouse.y - r.top)}px`);
+        });
+      }, { passive: true });
+    }
+
+    shouldStayBright() {
+      if (!this.state.autoDim || this.pipWin) return true;
+      if (this.isHovered || this.isDraggingOrResizing || this.ctxMenuEl) return true;
+      const doc = this.getHostDoc();
+      if (this.el.win.contains(doc.activeElement) && doc.activeElement !== doc.body) return true;
+      if (this.isPointerActive) return true;
+      return false;
+    }
+
+    refreshOpacityState(delayMs = 420) {
+      const { win } = this.el;
+      clearTimeout(this.dimTimer);
+      if (this.shouldStayBright()) {
+        win.classList.remove('is-dimmed');
+        win.classList.toggle('is-engaged', this.isPointerActive || (win.contains(this.getHostDoc().activeElement) && this.getHostDoc().activeElement !== this.getHostDoc().body));
+        return;
+      }
+      win.classList.remove('is-engaged');
+      this.dimTimer = setTimeout(() => {
+        if (!this.shouldStayBright()) {
+          win.classList.add('is-dimmed');
+        }
+      }, delayMs);
     }
 
     bindFocusOpacity() {
       const { win } = this.el;
 
-      const engage = () => {
-        clearTimeout(this.dimTimer);
-        this.engaged = true;
-        win.classList.add('is-engaged');
-        win.classList.remove('is-dimmed');
-      };
-
-      const scheduleDim = (delayMs = 420) => {
-        clearTimeout(this.dimTimer);
-        if (!this.state.autoDim || this.pipWin) {
-          win.classList.remove('is-dimmed');
-          return;
-        }
-        this.dimTimer = setTimeout(() => {
-          const doc = this.getHostDoc();
-          const hasFocusInside = win.contains(doc.activeElement);
-          if (!this.engaged && !hasFocusInside && !this.ctxMenuEl && !win.matches(':hover')) {
-            win.classList.add('is-dimmed');
-          }
-        }, delayMs);
-      };
-
       win.addEventListener('pointerenter', () => {
-        clearTimeout(this.dimTimer);
-        win.classList.remove('is-dimmed');
+        this.isHovered = true;
+        this.refreshOpacityState(0);
       });
 
       win.addEventListener('pointerleave', () => {
-        scheduleDim(450);
+        this.isHovered = false;
+        this.refreshOpacityState(420);
       });
 
       win.addEventListener('pointerdown', () => {
-        engage();
+        this.isPointerActive = true;
+        this.refreshOpacityState(0);
       }, true);
 
       win.addEventListener('focusin', () => {
-        engage();
+        this.isPointerActive = true;
+        this.refreshOpacityState(0);
       });
 
       win.addEventListener('focusout', () => {
         setTimeout(() => {
           const doc = this.getHostDoc();
           if (!win.contains(doc.activeElement)) {
-            this.engaged = false;
-            win.classList.remove('is-engaged');
-            scheduleDim(350);
+            this.isPointerActive = false;
+            this.refreshOpacityState(360);
           }
         }, 0);
       });
 
-      // Clicking outside the floating window disengages focus so it gracefully dims
       document.addEventListener('pointerdown', (e) => {
         if (this.ctxMenuEl && !this.ctxMenuEl.contains(e.target)) {
           this.closeContextMenu();
         }
-        if (this.engaged && !win.contains(e.target) && !(this.ctxMenuEl && this.ctxMenuEl.contains(e.target))) {
-          this.engaged = false;
-          win.classList.remove('is-engaged');
-          scheduleDim(360);
+        if (!win.contains(e.target) && !(this.ctxMenuEl && this.ctxMenuEl.contains(e.target))) {
+          this.isPointerActive = false;
+          this.refreshOpacityState(340);
         }
       }, true);
-
-      this._scheduleDim = scheduleDim;
     }
 
     syncDimButton() {
-      const { dimBtn, win } = this.el;
+      const { dimBtn } = this.el;
       dimBtn.classList.toggle('is-active', this.state.autoDim);
       dimBtn.title = this.state.autoDim
         ? '失焦自动变淡已开启（悬停或点击恢复高亮，点击切换常亮）'
         : '常亮不透明模式（点击开启失焦自动变淡）';
-      if (!this.state.autoDim) {
-        win.classList.remove('is-dimmed');
-      } else if (!this.engaged && !win.matches(':hover')) {
-        this._scheduleDim?.(220);
-      }
+      this.refreshOpacityState(220);
     }
 
     triggerWakePulse() {
@@ -608,15 +624,17 @@
       const { win, input, syncInputUi } = this.el;
       const updateTiers = (w, h) => {
         if (win.classList.contains('is-collapsed') || win.classList.contains('is-hidden')) return;
+        this.cachedWinRect = win.getBoundingClientRect();
         const isCompact = w < 276;
         const isWide = w >= 420 && h >= 360;
         const isShort = h < 300;
         win.classList.toggle('is-compact', isCompact);
         win.classList.toggle('is-wide', isWide);
         win.classList.toggle('is-short', isShort);
-        input.placeholder = isCompact
+        const nextPh = isCompact
           ? '回复 (Enter)'
           : (isWide ? '输入回复，右键任意消息可引用回复（Enter 发送，Shift+Enter 换行）' : '快速回复（右键消息可引用，Enter 发送）');
+        if (input.placeholder !== nextPh) input.placeholder = nextPh;
         syncInputUi();
         if (!this.userScrolledUp) {
           requestAnimationFrame(() => this.scrollBodyToBottom(false));
@@ -654,11 +672,10 @@
         const onMove = (ev) => {
           const dx = ev.clientX - startX;
           const dy = ev.clientY - startY;
-          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-            if (!moved) {
-              moved = true;
-              win.classList.add('is-dragging');
-            }
+          if (!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+            moved = true;
+            this.isDraggingOrResizing = true;
+            win.classList.add('is-dragging');
           }
           if (!moved) return;
           const nextLeft = Math.max(8, Math.min(window.innerWidth - rect.width - 8, origLeft + dx));
@@ -674,9 +691,14 @@
         const onUp = () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
+          this.isDraggingOrResizing = false;
           win.classList.remove('is-dragging');
+          this.cachedWinRect = win.getBoundingClientRect();
           if (moved) {
+            // Release sticky click-focus after drag so moving mouse away dims naturally
+            this.isPointerActive = false;
             saveFloatState(this.state);
+            this.refreshOpacityState(420);
           } else if (this.state.collapsed) {
             this.setCollapsed(false);
           }
@@ -704,8 +726,8 @@
           const maxH = Math.min(MAX_H, window.innerHeight - 20);
           const maxW = Math.min(MAX_W, window.innerWidth - 20);
 
+          this.isDraggingOrResizing = true;
           win.classList.add('is-resizing');
-          // Lock to explicit left/top so west/north resizing is rock-solid
           win.style.left = `${Math.round(origLeft)}px`;
           win.style.top = `${Math.round(origTop)}px`;
           win.style.right = 'auto';
@@ -764,8 +786,12 @@
           const onUp = () => {
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            this.isDraggingOrResizing = false;
+            this.isPointerActive = false;
             win.classList.remove('is-resizing');
+            this.cachedWinRect = win.getBoundingClientRect();
             saveFloatState(this.state);
+            this.refreshOpacityState(420);
           };
 
           window.addEventListener('pointermove', onMove);
@@ -807,13 +833,14 @@
           win.style.top = `${clampedY}px`;
         }
       }
+      this.cachedWinRect = win.getBoundingClientRect();
     }
 
     applyVisibility() {
       const { win, collapseBtn } = this.el;
       win.classList.toggle('is-hidden', !this.state.open);
       win.classList.toggle('is-collapsed', this.state.collapsed);
-      collapseBtn.replaceChildren(createSvg(this.state.collapsed ? 'expand' : 'min', 13));
+      collapseBtn.replaceChildren(createSvg(this.state.collapsed ? 'expand' : 'min', 13, this.getHostDoc()));
       API.syncAllToolbars?.();
     }
 
@@ -823,6 +850,7 @@
       this.state.collapsed = !!val;
       saveFloatState(this.state);
       this.applyVisibility();
+      this.cachedWinRect = this.el.win.getBoundingClientRect();
       if (!this.state.collapsed) {
         this.unreadCount = 0;
         this.updateBadges();
@@ -838,32 +866,46 @@
       this.applyGeometry();
       this.applyVisibility();
 
-      // Entrance spring + specular sheen animation
       const { win } = this.el;
       win.classList.remove('is-dimmed', 'is-entering');
       void win.offsetWidth;
       win.classList.add('is-entering');
       setTimeout(() => win.classList.remove('is-entering'), 760);
 
-      this.engaged = true;
-      win.classList.add('is-engaged');
+      // Start bright on open; if user doesn't hover or click in within 1.8s, smoothly dim
+      this.isPointerActive = false;
+      this.refreshOpacityState(1800);
 
-      this.lastSignature = '';
-      this.knownClientIds.clear();
+      this.resetRenderCache();
       this.pollOnce(true, true);
       this.startPollingIfOpen();
+    }
+
+    resetRenderCache() {
+      this.lastFastKey = '';
+      this.lastSignature = '';
+      this.lastTailKey = '';
+      this.lastRecalledCount = 0;
+      this.lastRenderedTs = 0;
+      this.renderedIds = [];
     }
 
     close() {
       this.closeContextMenu();
       this.clearReplyTarget();
+      try {
+        if (this.el.win.contains(this.getHostDoc().activeElement)) {
+          this.getHostDoc().activeElement?.blur?.();
+        }
+      } catch (_) {}
       if (this.pipWin) {
         try {
           this.pipWin.close();
         } catch (_) {}
       }
       this.state.open = false;
-      this.engaged = false;
+      this.isPointerActive = false;
+      this.isHovered = false;
       saveFloatState(this.state);
       this.stopPolling();
       this.applyVisibility();
@@ -892,9 +934,8 @@
       replyWho.textContent = `回复 ${this.replyTargetName}`;
       replySnippet.textContent = getMessagePlainSummary(msg);
       replyWrap.classList.add('is-open');
-      this.engaged = true;
-      this.el.win.classList.add('is-engaged');
-      this.el.win.classList.remove('is-dimmed');
+      this.isPointerActive = true;
+      this.refreshOpacityState(0);
       requestAnimationFrame(() => input.focus());
     }
 
@@ -908,6 +949,7 @@
       if (this.ctxMenuEl) {
         this.ctxMenuEl.remove();
         this.ctxMenuEl = null;
+        this.refreshOpacityState(420);
       }
       if (this.ctxTargetRow) {
         this.ctxTargetRow.classList.remove('is-context-target');
@@ -940,7 +982,19 @@
           label: '复制文字',
           action: async () => {
             try {
-              await navigator.clipboard.writeText(plainText);
+              const clip = (hostWin.navigator || navigator).clipboard;
+              if (clip && typeof clip.writeText === 'function') {
+                await clip.writeText(plainText);
+              } else {
+                const ta = doc.createElement('textarea');
+                ta.value = plainText;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                doc.body.appendChild(ta);
+                ta.select();
+                doc.execCommand('copy');
+                ta.remove();
+              }
               this.showMiniToast('已复制到剪贴板');
             } catch (_) {
               this.showMiniToast('复制失败');
@@ -961,7 +1015,7 @@
         const btn = doc.createElement('button');
         btn.type = 'button';
         btn.className = 'dy-im-float-ctx-item';
-        btn.append(createSvg(it.icon, 13), doc.createTextNode(it.label));
+        btn.append(createSvg(it.icon, 13, doc), doc.createTextNode(it.label));
         btn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           this.closeContextMenu();
@@ -972,7 +1026,6 @@
 
       doc.body.appendChild(menu);
 
-      // Position cleanly clamped inside host viewport, setting transform-origin to click corner
       const mr = menu.getBoundingClientRect();
       const vw = hostWin.innerWidth;
       const vh = hostWin.innerHeight;
@@ -997,6 +1050,7 @@
       this.ctxMenuEl = menu;
       this.ctxTargetRow = rowEl;
       rowEl?.classList.add('is-context-target');
+      this.refreshOpacityState(0);
     }
 
     async togglePiP() {
@@ -1013,7 +1067,6 @@
         });
         this.pipWin = pip;
 
-        // Copy scoped styles + CSS variables into PiP window
         const styleEl = pip.document.createElement('style');
         let cssText = ':root{--dy-spring:cubic-bezier(0.22,1.18,0.36,1);--dy-expo:cubic-bezier(0.16,1,0.3,1);}html,body{margin:0;padding:0;width:100%;height:100%;background:#12141e;overflow:hidden;}';
         for (const sheet of document.styleSheets) {
@@ -1047,6 +1100,7 @@
           document.body.appendChild(this.el.win);
           this.applyGeometry();
           this.applyVisibility();
+          this.refreshOpacityState(420);
           requestAnimationFrame(() => this.scrollBodyToBottom(false));
         });
       } catch (_) {}
@@ -1056,7 +1110,11 @@
       this.stopPolling();
       if (!this.state.open) return;
       this.pollOnce(true, true);
-      this.pollTimer = setInterval(() => this.pollOnce(false, false), POLL_MS);
+      this.pollTimer = setInterval(() => {
+        // Skip background work when tab is hidden unless desktop PiP window is active
+        if (document.hidden && !this.pipWin) return;
+        this.pollOnce(false, false);
+      }, POLL_MS);
     }
 
     stopPolling() {
@@ -1089,25 +1147,38 @@
 
     pollOnce(forceScroll, isInitialCascade = false) {
       if (!this.state.open) return;
-      const list = document.querySelector('.messageMessageListlist, [class*="messageMessageListlist"]');
+      const list = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
       const { dot, avatar, title, body } = this.el;
 
       if (!list) {
         dot.classList.add('is-offline');
-        if (!this.lastSignature) {
-          title.textContent = '最新消息（未打开聊天）';
-          body.innerHTML = '<div class="dy-im-float-empty">请先在右侧打开一个好友私信会话，<br>悬浮窗会自动实时同步最新消息。</div>';
-          this.lastSignature = '__offline__';
+        if (this.lastFastKey !== '__offline__') {
+          this.lastFastKey = '__offline__';
+          if (this.renderedIds.length > 0 && this.lastOpponentName) {
+            title.textContent = `最新 · ${this.lastOpponentName}（私信已收起）`;
+          } else {
+            title.textContent = '最新消息（未打开聊天）';
+            body.innerHTML = '<div class="dy-im-float-empty">请先在右侧打开一个好友私信会话，<br>悬浮窗会自动实时同步最新消息。</div>';
+          }
         }
         return;
       }
 
       dot.classList.remove('is-offline');
       const internals = API.getInternals(list);
-      const rows = internals?.syProps?.rows;
+      const syProps = internals?.syProps;
+      const rows = syProps?.rows;
       const convId = internals?.convId || 'default';
-      const op = getOpponentMeta(list);
+      if (!Array.isArray(rows) || rows.length === 0) return;
 
+      // Zero-allocation fast path: check convId + rows.length + syProps.version + last row id/recall
+      const lastRaw = rows[rows.length - 1];
+      const fastKey = `${convId}|${rows.length}|${syProps.version || ''}|${lastRaw?.clientId || ''}|${lastRaw?.message?.isRecalled ? 1 : 0}`;
+      if (!forceScroll && fastKey === this.lastFastKey) return;
+      this.lastFastKey = fastKey;
+
+      const op = getOpponentMeta(list);
+      this.lastOpponentName = op.name;
       title.textContent = op.name ? `最新 · ${op.name}` : '最新消息';
       if (op.avatar) {
         if (avatar.src !== op.avatar) avatar.src = op.avatar;
@@ -1116,30 +1187,53 @@
         avatar.style.display = 'none';
       }
 
-      if (!Array.isArray(rows) || rows.length === 0) return;
+      const visibleRows = [];
+      for (let i = Math.max(0, rows.length - MAX_RENDER_MESSAGES - 20); i < rows.length; i++) {
+        const r = rows[i];
+        if (r && r.message && r.message.visible !== false && !r.timeOnly) {
+          visibleRows.push(r);
+        }
+      }
+      const tail = visibleRows.length > MAX_RENDER_MESSAGES
+        ? visibleRows.slice(-MAX_RENDER_MESSAGES)
+        : visibleRows;
 
-      const visibleRows = rows.filter((r) => r && r.message && r.message.visible !== false && !r.timeOnly);
-      const tail = visibleRows.slice(-MAX_RENDER_MESSAGES);
       const lastMsg = tail[tail.length - 1]?.message;
-      const tailId = lastMsg ? `${lastMsg.clientId || ''}:${lastMsg.serverId || ''}:${lastMsg.isRecalled ? 1 : 0}` : '';
-      const recalledCount = tail.reduce((acc, r) => acc + (r.message?.isRecalled ? 1 : 0), 0);
-      const sig = `${convId}|${visibleRows.length}|${tailId}|${recalledCount}`;
-
-      if (sig === this.lastSignature) return;
+      const tailKey = lastMsg ? `${lastMsg.clientId || ''}:${lastMsg.serverId || ''}:${lastMsg.isRecalled ? 1 : 0}` : '';
+      let recalledCount = 0;
+      for (let i = 0; i < tail.length; i++) {
+        if (tail[i].message?.isRecalled) recalledCount++;
+      }
+      const sig = `${convId}|${rows.length}|${tailKey}|${recalledCount}`;
+      if (!forceScroll && sig === this.lastSignature) return;
 
       const isSameConv = convId === this.lastConvId;
-      let addedCount = 0;
-      if (isSameConv && this.lastTailId && tailId !== this.lastTailId) {
-        const oldIdx = tail.findIndex((r) => `${r.message.clientId || ''}:${r.message.serverId || ''}:${r.message.isRecalled ? 1 : 0}` === this.lastTailId);
-        addedCount = oldIdx >= 0 ? Math.max(0, tail.length - 1 - oldIdx) : 1;
+      let addedRows = null;
+
+      // Keyed incremental append fast path: avoids destroying existing <img> stickers/cards & preserves context menus!
+      if (
+        isSameConv &&
+        !isInitialCascade &&
+        this.renderedIds.length > 0 &&
+        recalledCount === this.lastRecalledCount
+      ) {
+        const prevLastId = this.renderedIds[this.renderedIds.length - 1];
+        const matchIdx = tail.findIndex((r) => r.message?.clientId === prevLastId);
+        if (matchIdx >= 0 && matchIdx < tail.length - 1) {
+          addedRows = tail.slice(matchIdx + 1);
+        } else if (matchIdx === tail.length - 1) {
+          this.lastSignature = sig;
+          return;
+        }
       }
 
+      const addedCount = addedRows ? addedRows.length : (isSameConv && this.lastTailKey && tailKey !== this.lastTailKey ? 1 : 0);
       const wasNearBottom = forceScroll || !isSameConv || !this.userScrolledUp;
-      const prevKnown = isSameConv ? new Set(this.knownClientIds) : new Set();
 
       this.lastSignature = sig;
       this.lastConvId = convId;
-      this.lastTailId = tailId;
+      this.lastTailKey = tailKey;
+      this.lastRecalledCount = recalledCount;
 
       if (!isSameConv) {
         this.unreadCount = 0;
@@ -1153,9 +1247,13 @@
         }
       }
 
-      this.renderMessages(tail, op, prevKnown, isInitialCascade || !isSameConv);
+      if (addedRows) {
+        this.appendMessagesIncremental(addedRows, op);
+      } else {
+        this.renderMessagesFull(tail, op, isInitialCascade || !isSameConv);
+      }
 
-      this.knownClientIds = new Set(tail.map((r) => r.message?.clientId).filter(Boolean));
+      this.renderedIds = tail.map((r) => r.message?.clientId).filter(Boolean);
 
       if (wasNearBottom) {
         this.scrollBodyToBottom(addedCount > 0 && isSameConv && !forceScroll);
@@ -1164,7 +1262,109 @@
       this.updateBadges();
     }
 
-    renderMessages(rows, op, prevKnown, cascadeMode) {
+    buildMessageRowNode(m, op, doc, animClass, staggerIdx) {
+      if (m.isRecalled) {
+        const rec = doc.createElement('div');
+        rec.className = 'dy-im-float-recalled';
+        rec.dataset.msgId = m.clientId || '';
+        rec.textContent = m.isFromMe ? '你撤回了一条消息' : `${op.name || '对方'}撤回了一条消息`;
+        return rec;
+      }
+
+      const rowEl = doc.createElement('div');
+      rowEl.className = `dy-im-float-row${m.isFromMe ? ' is-me' : ''}`;
+      if (m.clientId) rowEl.dataset.msgId = m.clientId;
+
+      if (animClass === 'new') {
+        rowEl.classList.add('is-anim-new');
+      } else if (animClass === 'cascade') {
+        rowEl.classList.add('is-anim-cascade');
+        rowEl.style.setProperty('--stagger', String(staggerIdx));
+      }
+
+      rowEl.addEventListener('contextmenu', (e) => {
+        this.openContextMenu(e, m, op.name, rowEl);
+      });
+
+      if (!m.isFromMe && op.avatar) {
+        const av = doc.createElement('img');
+        av.className = 'dy-im-float-msg-avatar';
+        av.src = op.avatar;
+        rowEl.appendChild(av);
+      }
+
+      const wrap = doc.createElement('div');
+      wrap.className = 'dy-im-float-bubble-wrap';
+      wrap.appendChild(this.renderMessageContent(m, doc));
+      rowEl.appendChild(wrap);
+
+      const rowActs = doc.createElement('div');
+      rowActs.className = 'dy-im-float-row-actions';
+
+      const replyAct = doc.createElement('button');
+      replyAct.type = 'button';
+      replyAct.className = 'dy-im-float-mini-act';
+      replyAct.title = '回复这条消息（也可右键点击消息）';
+      replyAct.appendChild(createSvg('reply', 12, doc));
+      replyAct.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setReplyTarget(m, op.name);
+      });
+      rowActs.appendChild(replyAct);
+
+      if (m.clientId) {
+        const locAct = doc.createElement('button');
+        locAct.type = 'button';
+        locAct.className = 'dy-im-float-mini-act';
+        locAct.title = '在主聊天框定位到这条消息';
+        locAct.appendChild(createSvg('locate', 12, doc));
+        locAct.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.locateInMain(m);
+        });
+        rowActs.appendChild(locAct);
+      }
+
+      rowEl.appendChild(rowActs);
+      return rowEl;
+    }
+
+    appendMessagesIncremental(newRows, op) {
+      const { body } = this.el;
+      const doc = this.getHostDoc();
+      const frag = doc.createDocumentFragment();
+
+      for (let i = 0; i < newRows.length; i++) {
+        const m = newRows[i].message;
+        if (!m) continue;
+        const ts = m.createdAt instanceof Date ? m.createdAt.getTime() : Number(m.createdAt) || 0;
+        if (ts > 0 && (!this.lastRenderedTs || ts - this.lastRenderedTs > 5 * 60 * 1000)) {
+          const timeDiv = doc.createElement('div');
+          timeDiv.className = 'dy-im-float-time';
+          timeDiv.textContent = formatTime(ts);
+          frag.appendChild(timeDiv);
+          this.lastRenderedTs = ts;
+        }
+        frag.appendChild(this.buildMessageRowNode(m, op, doc, 'new', 0));
+      }
+
+      body.appendChild(frag);
+
+      // Trim excess oldest nodes while keeping DOM bounded to MAX_RENDER_MESSAGES
+      let msgNodes = body.querySelectorAll('[data-msg-id]');
+      let excess = msgNodes.length - MAX_RENDER_MESSAGES;
+      while (excess > 0 && body.firstElementChild) {
+        const first = body.firstElementChild;
+        if (first.dataset && 'msgId' in first.dataset) excess--;
+        first.remove();
+      }
+      // Clean orphan leading time divider if left behind
+      while (body.firstElementChild && body.firstElementChild.classList.contains('dy-im-float-time') && body.children.length > 1 && body.children[1].classList.contains('dy-im-float-time')) {
+        body.firstElementChild.remove();
+      }
+    }
+
+    renderMessagesFull(rows, op, cascadeMode) {
       const { body } = this.el;
       const doc = this.getHostDoc();
       const prevScrollTop = body.scrollTop;
@@ -1173,8 +1373,7 @@
       const total = rows.length;
 
       for (let i = 0; i < total; i++) {
-        const r = rows[i];
-        const m = r.message;
+        const m = rows[i].message;
         if (!m) continue;
 
         const ts = m.createdAt instanceof Date ? m.createdAt.getTime() : Number(m.createdAt) || 0;
@@ -1186,75 +1385,12 @@
           lastTs = ts;
         }
 
-        if (m.isRecalled) {
-          const rec = doc.createElement('div');
-          rec.className = 'dy-im-float-recalled';
-          rec.textContent = m.isFromMe ? '你撤回了一条消息' : `${op.name || '对方'}撤回了一条消息`;
-          frag.appendChild(rec);
-          continue;
-        }
-
-        const rowEl = doc.createElement('div');
-        rowEl.className = `dy-im-float-row${m.isFromMe ? ' is-me' : ''}`;
-
-        // Spring animations for new arrivals or initial/conv-switch bottom cascade
-        const isBrandNew = !cascadeMode && m.clientId && prevKnown.size > 0 && !prevKnown.has(m.clientId);
-        if (isBrandNew) {
-          rowEl.classList.add('is-anim-new');
-        } else if (cascadeMode && i >= total - 8) {
-          rowEl.classList.add('is-anim-cascade');
-          rowEl.style.setProperty('--stagger', String(i - Math.max(0, total - 8)));
-        }
-
-        // Right-click ANY message to reply / copy / locate!
-        rowEl.addEventListener('contextmenu', (e) => {
-          this.openContextMenu(e, m, op.name, rowEl);
-        });
-
-        if (!m.isFromMe && op.avatar) {
-          const av = doc.createElement('img');
-          av.className = 'dy-im-float-msg-avatar';
-          av.src = op.avatar;
-          rowEl.appendChild(av);
-        }
-
-        const wrap = doc.createElement('div');
-        wrap.className = 'dy-im-float-bubble-wrap';
-        wrap.appendChild(this.renderMessageContent(m, doc));
-        rowEl.appendChild(wrap);
-
-        // Compact hover actions: quick Reply + Locate
-        const rowActs = doc.createElement('div');
-        rowActs.className = 'dy-im-float-row-actions';
-
-        const replyAct = doc.createElement('button');
-        replyAct.type = 'button';
-        replyAct.className = 'dy-im-float-mini-act';
-        replyAct.title = '回复这条消息（也可右键点击消息）';
-        replyAct.appendChild(createSvg('reply', 12));
-        replyAct.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.setReplyTarget(m, op.name);
-        });
-        rowActs.appendChild(replyAct);
-
-        if (m.clientId) {
-          const locAct = doc.createElement('button');
-          locAct.type = 'button';
-          locAct.className = 'dy-im-float-mini-act';
-          locAct.title = '在主聊天框定位到这条消息';
-          locAct.appendChild(createSvg('locate', 12));
-          locAct.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.locateInMain(m);
-          });
-          rowActs.appendChild(locAct);
-        }
-
-        rowEl.appendChild(rowActs);
-        frag.appendChild(rowEl);
+        const useCascade = cascadeMode && i >= total - 8;
+        const stagger = useCascade ? (i - Math.max(0, total - 8)) : 0;
+        frag.appendChild(this.buildMessageRowNode(m, op, doc, useCascade ? 'cascade' : '', stagger));
       }
 
+      this.lastRenderedTs = lastTs;
       body.replaceChildren(frag);
       if (this.userScrolledUp) {
         body.scrollTop = prevScrollTop;
@@ -1274,6 +1410,7 @@
           const img = doc.createElement('img');
           img.className = 'dy-im-float-card-thumb';
           img.src = cover;
+          img.loading = 'lazy';
           card.appendChild(img);
         }
         const meta = doc.createElement('div');
@@ -1300,6 +1437,7 @@
           const img = doc.createElement('img');
           img.className = 'dy-im-float-card-thumb';
           img.src = cover;
+          img.loading = 'lazy';
           card.appendChild(img);
         }
         const meta = doc.createElement('div');
@@ -1379,7 +1517,6 @@
       this.sending = true;
       syncInputUi();
 
-      // Send button launch micro-animation
       sendBtn.classList.remove('is-launching');
       void sendBtn.offsetWidth;
       sendBtn.classList.add('is-launching');
@@ -1392,8 +1529,13 @@
       const targetReply = this.replyTarget;
 
       try {
-        if (targetReply && typeof setReferencedMsg === 'function') {
-          setReferencedMsg(targetReply);
+        if (typeof setReferencedMsg === 'function') {
+          if (targetReply) {
+            setReferencedMsg(targetReply);
+          } else if (prevRef) {
+            // Prevent a plain floating reply from accidentally quoting an unrelated main-input reply target
+            setReferencedMsg(undefined);
+          }
         }
         editorObj.setText(text);
         await wait(75);
