@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "抖音私信防跳底",
+  "version": "1.1.0",
+  "description": "抖音网页版私信防跳底、一键回到上次浏览位置，外加独立最新消息悬浮窗。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "抖音私信防跳底",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.douyin.com/*",
+        "https://douyin.com/*",
+        "https://chat.douyin.com/*"
+      ],
+      "css": ["styles.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.douyin.com/*",
+        "https://douyin.com/*",
+        "https://chat.douyin.com/*"
+      ],
+      "js": ["content.js", "floating.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}
