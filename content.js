@@ -288,16 +288,26 @@
   function findMessageElementInDom(list, anchor) {
     if (!anchor) return null;
     if (anchor.clientId) {
-      const nodes = list.querySelectorAll('[data-message-id]');
-      for (let i = 0; i < nodes.length; i++) {
-        if (nodes[i].dataset.messageId === anchor.clientId) return nodes[i];
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        const direct = list.querySelector(`[data-message-id="${CSS.escape(anchor.clientId)}"]`);
+        if (direct) return direct;
+      } else {
+        const nodes = list.querySelectorAll('[data-message-id]');
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodes[i].dataset.messageId === anchor.clientId) return nodes[i];
+        }
       }
     }
     if (anchor.serverId) {
-      const serverNodes = list.querySelectorAll('[data-message-server-id]');
-      for (let i = 0; i < serverNodes.length; i++) {
-        if (serverNodes[i].dataset.messageServerId === anchor.serverId) {
-          return serverNodes[i].closest('[data-message-id]') || serverNodes[i];
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        const sNode = list.querySelector(`[data-message-server-id="${CSS.escape(String(anchor.serverId))}"]`);
+        if (sNode) return sNode.closest('[data-message-id]') || sNode;
+      } else {
+        const serverNodes = list.querySelectorAll('[data-message-server-id]');
+        for (let i = 0; i < serverNodes.length; i++) {
+          if (serverNodes[i].dataset.messageServerId === anchor.serverId) {
+            return serverNodes[i].closest('[data-message-id]') || serverNodes[i];
+          }
         }
       }
     }
@@ -1015,6 +1025,8 @@
       }
       const next = extractAnchorFromElement(this.list, focal, 'pinned', true);
       if (next) {
+        this.lastStableDist = next.distFromBottom;
+        this.lastStableAnchor = next;
         this.setAnchor(next);
         flashHighlight(focal);
         this.showToast(`已钉住锚点：${next.preview}`);
@@ -1433,7 +1445,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '1.2.2',
+    version: '1.2.3',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
     getPrimaryList: getPrimaryMessageList,

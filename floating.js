@@ -450,6 +450,9 @@
       };
 
       input.addEventListener('input', syncInputUi);
+      // Isolate typing from Douyin global video hotkeys (Space/M/X/Z/Arrow keys on keydown/keyup/keypress)
+      input.addEventListener('keyup', (e) => e.stopPropagation());
+      input.addEventListener('keypress', (e) => e.stopPropagation());
       input.addEventListener('keydown', (e) => {
         e.stopPropagation();
         if (e.key === 'Escape' && this.replyTarget) {
@@ -847,8 +850,9 @@
       const { win } = this.el;
       if (typeof this.state.x === 'number' && typeof this.state.y === 'number') {
         const w = this.state.collapsed ? 180 : this.state.w;
+        const h = this.state.collapsed ? 44 : this.state.h;
         const clampedX = Math.max(8, Math.min(window.innerWidth - w - 8, this.state.x));
-        const clampedY = Math.max(8, Math.min(window.innerHeight - 48, this.state.y));
+        const clampedY = Math.max(8, Math.min(window.innerHeight - h - 8, this.state.y));
         if (clampedX !== this.state.x || clampedY !== this.state.y) {
           this.state.x = clampedX;
           this.state.y = clampedY;
@@ -871,15 +875,17 @@
       if (this.pipWin) return;
       this.closeContextMenu();
       this.state.collapsed = !!val;
-      saveFloatState(this.state);
       this.applyVisibility();
-      this.cachedWinRect = this.el.win.getBoundingClientRect();
       if (!this.state.collapsed) {
+        this.clampIntoViewport();
         this.unreadCount = 0;
         this.updateBadges();
         this._updateTiers?.(this.state.w, this.state.h);
         requestAnimationFrame(() => this.scrollBodyToBottom(false));
+      } else {
+        this.cachedWinRect = this.el.win.getBoundingClientRect();
       }
+      saveFloatState(this.state);
     }
 
     open() {
@@ -1076,32 +1082,59 @@
       this.refreshOpacityState(0);
     }
 
+    requestExtensionCssText() {
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (css) => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener('dy-im-anchor:css-ready', onReady);
+          clearTimeout(timer);
+          resolve(css || '');
+        };
+        const onReady = (e) => finish(typeof e.detail === 'string' ? e.detail : '');
+        const timer = setTimeout(() => finish(''), 350);
+        window.addEventListener('dy-im-anchor:css-ready', onReady, { once: true });
+        window.dispatchEvent(new CustomEvent('dy-im-anchor:need-css'));
+      });
+    }
+
     async togglePiP() {
       if (!('documentPictureInPicture' in window)) return;
+      if (this._pipOpening) return;
       this.closeContextMenu();
       if (this.pipWin) {
         this.pipWin.close();
         return;
       }
+      this._pipOpening = true;
       try {
+        // Call requestWindow synchronously inside user gesture before any await!
         const pip = await window.documentPictureInPicture.requestWindow({
           width: Math.max(280, this.state.w),
           height: Math.max(360, this.state.h),
         });
         this.pipWin = pip;
 
-        const styleEl = pip.document.createElement('style');
-        let cssText = ':root{--dy-spring:cubic-bezier(0.22,1.18,0.36,1);--dy-expo:cubic-bezier(0.16,1,0.3,1);}html,body{margin:0;padding:0;width:100%;height:100%;background:#12141e;overflow:hidden;}';
-        for (const sheet of document.styleSheets) {
-          try {
-            for (const rule of sheet.cssRules) {
-              if (rule.cssText && (rule.cssText.includes('dy-im-float') || rule.cssText.includes('dy-float-'))) {
-                cssText += rule.cssText + '\n';
-              }
-            }
-          } catch (_) {}
+        const baseCss = ':root{--dy-spring:cubic-bezier(0.22,1.18,0.36,1);--dy-expo:cubic-bezier(0.16,1,0.3,1);}html,body{margin:0;padding:0;width:100%;height:100%;background:#12141e;overflow:hidden;}\n';
+        let copiedCss = await this.requestExtensionCssText();
+        if (pip.closed) {
+          this.pipWin = null;
+          return;
         }
-        styleEl.textContent = cssText;
+        if (!copiedCss) {
+          for (const sheet of document.styleSheets) {
+            try {
+              for (const rule of sheet.cssRules) {
+                if (rule.cssText && (rule.cssText.includes('dy-im-float') || rule.cssText.includes('dy-float-'))) {
+                  copiedCss += rule.cssText + '\n';
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        const styleEl = pip.document.createElement('style');
+        styleEl.textContent = baseCss + copiedCss;
         pip.document.head.appendChild(styleEl);
 
         pip.document.addEventListener('pointerdown', (e) => {
@@ -1124,6 +1157,7 @@
         this.el.win.classList.remove('is-collapsed', 'is-dimmed');
         this.el.win.classList.add('is-pip');
         pip.document.body.appendChild(this.el.win);
+        this._updateTiers?.(pip.innerWidth, pip.innerHeight);
         requestAnimationFrame(() => this.scrollBodyToBottom(false));
 
         pip.addEventListener('pagehide', () => {
@@ -1136,7 +1170,11 @@
           this.refreshOpacityState(420);
           requestAnimationFrame(() => this.scrollBodyToBottom(false));
         });
-      } catch (_) {}
+      } catch (_) {
+        this.pipWin = null;
+      } finally {
+        this._pipOpening = false;
+      }
     }
 
     startPollingIfOpen() {
@@ -1265,7 +1303,18 @@
         }
       }
 
-      const addedCount = addedRows ? addedRows.length : (isSameConv && this.lastTailKey && tailKey !== this.lastTailKey ? 1 : 0);
+      const prevLastId = this.renderedIds.length ? this.renderedIds[this.renderedIds.length - 1] : '';
+      const hasTrulyNewTail = !!(
+        isSameConv &&
+        lastMsg?.clientId &&
+        prevLastId &&
+        lastMsg.clientId !== prevLastId &&
+        !this.renderedIds.includes(lastMsg.clientId) &&
+        !lastMsg.isRecalled
+      );
+      const addedCount = addedRows
+        ? addedRows.filter((r) => !r.message?.isRecalled).length
+        : (hasTrulyNewTail ? 1 : 0);
       const wasNearBottom = forceScroll || !isSameConv || !this.userScrolledUp;
 
       this.lastSignature = sig;
