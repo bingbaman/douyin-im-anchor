@@ -16,11 +16,18 @@
     '540p': 540,
   };
 
+  const IS_MAC = typeof v2.IS_MAC === 'boolean' ? v2.IS_MAC : /Mac/i.test(navigator.platform || '');
+  const ALT_KEY_LABEL = IS_MAC ? '⌥' : 'Alt+';
+  const PASTE_KEY_LABEL = IS_MAC ? '⌘V' : 'Ctrl+V';
+
   const MOUSE_HOLD_DELAY_MS = 220;
   const KEY_HOLD_DELAY_MS = 240;
   const FRAME_STEP_SEC = 1 / 30;
   const MICRO_SCRUB_SEC = 5;
-  const VOLUME_STEP = 0.05;
+  const WHEEL_PX_PER_PERCENT = 10;
+  const WHEEL_MAX_STEP_PCT = 8;
+  const WHEEL_LATCH_MS = 140;
+  const VOLUME_STORAGE_THROTTLE_MS = 120;
   const SPEED_CYCLE_STEPS = [1.0, 1.25, 1.5, 2.0];
   const HOLD_HUD_ID = 'hold-speed';
 
@@ -71,9 +78,19 @@
   let mouseHoldTimer = 0;
   let mouseDownPos = null;
   let mouseHoldVideo = null;
+  let pendingMouseHold = null; // { target, clientX, clientY, screenX, screenY, startedAt, suppressedContextMenu }
   let suppressContextMenuUntil = 0;
   let holdMoveListenerAttached = false;
   let wheelListenerAttached = false;
+
+  // Wheel volume pixel accumulator, momentum latch & storage throttle
+  let wheelPixelAccum = 0;
+  let wheelVolumeLatchUntil = 0;
+  let wheelVolumeLastEventAt = 0;
+  let wheelVolumeVideo = null;
+  let volumeStorageTimer = 0;
+  let pendingVolumeStorage = null;
+  let lastVolumeStorageWriteAt = 0;
 
   let keyHoldTimer = 0;
   let keyHoldCode = '';
@@ -91,6 +108,15 @@
     return typeof v2.getPrefsReadonly === 'function' ? v2.getPrefsReadonly() : v2.getPrefs();
   }
 
+  function extractModalQueryAwemeId(urlStr) {
+    try {
+      const m = String(urlStr || '').match(/[?&](?:modal_id|aweme_id|item_id)=(\d{15,22})\b/);
+      return m && v2.isValidAwemeId(m[1]) ? m[1] : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function buildVideoContext(video, isModal) {
     const rect = video.getBoundingClientRect();
     const slideRoot =
@@ -105,10 +131,28 @@
     const playerRoot =
       video.closest('.xgplayer, .douyin-player, [data-e2e="feed-active-video"]') ||
       slideRoot;
-    const awemeId =
-      (isModal ? v2.extractAwemeIdFromUrl(window.location.href) : null) ||
+    const modalRoot = isModal
+      ? video.closest('[data-e2e="modal-video-container"], .modalPlayer') || outerRoot
+      : null;
+
+    let awemeId =
       v2.extractAwemeIdFromScope(slideRoot) ||
-      v2.extractAwemeId(video);
+      (modalRoot && modalRoot !== slideRoot ? v2.extractAwemeIdFromScope(modalRoot) : null);
+    if (!awemeId && isModal) {
+      // Modal scope: check React Fiber first, then query-param fallback only (never /video/:id or /note/:id pathname)
+      if (typeof v2.findFiberItem === 'function') {
+        const fiberItem =
+          v2.findFiberItem(slideRoot || video, { steps: 18 }) ||
+          (modalRoot && modalRoot !== slideRoot ? v2.findFiberItem(modalRoot, { steps: 18 }) : null);
+        const fId = fiberItem && (fiberItem.awemeId || fiberItem.aweme_id || fiberItem.itemId || fiberItem.item_id);
+        if (v2.isValidAwemeId(fId)) awemeId = String(fId).trim();
+      }
+      if (!awemeId) {
+        awemeId = extractModalQueryAwemeId(window.location.href);
+      }
+    } else if (!awemeId) {
+      awemeId = v2.extractAwemeId(video);
+    }
     const cleanId = v2.isValidAwemeId(awemeId) ? String(awemeId).trim() : null;
     return {
       video,
@@ -299,7 +343,7 @@
       const filename = `douyin-frame-${awemePart}-${mmss}.png`;
 
       const copyRes = await copyPngBlobToClipboard(blob);
-      let title = '已复制高清原帧，可直接 Ctrl+V 贴进聊天';
+      let title = `已复制高清原帧，可直接 ${PASTE_KEY_LABEL} 贴进聊天`;
       let tone = 'success';
 
       if (!copyRes.ok) {
@@ -404,6 +448,7 @@
       mouseHoldTimer = 0;
       mouseDownPos = null;
       mouseHoldVideo = null;
+      pendingMouseHold = null;
       suppressContextMenuUntil = 0;
       detachHoldMoveListener();
       clearTimeout(keyHoldTimer);
@@ -596,7 +641,7 @@
         id: 'frame-capture',
         icon: 'camera',
         label: '截帧',
-        title: '一键纯净截帧 (Alt+S)',
+        title: `一键纯净截帧 (${ALT_KEY_LABEL}S)`,
         order: 210,
         group: 'player',
         zone: 'bottom',
@@ -835,7 +880,7 @@
     const targetRank = QUALITY_RANK[pref] || 0;
     if (!targetRank) return { applied: false, reason: 'invalid_pref' };
 
-    const guardKey = ctx.awemeId || ctx.sig;
+    const guardKey = ctx.sig;
     if (!force && appliedQualityMap.get(guardKey) === pref) {
       return { applied: false, reason: 'already_applied' };
     }
@@ -867,6 +912,22 @@
     }
   }
 
+  function clearSlidePrefCaches(sig) {
+    if (!sig) return;
+    const prefix = `${sig}|`;
+    for (const key of appliedSpeedClickSet) {
+      if (key.startsWith(prefix)) appliedSpeedClickSet.delete(key);
+    }
+    for (const key of appliedClearSet) {
+      if (key.startsWith(prefix)) appliedClearSet.delete(key);
+    }
+    for (const key of appliedDanmakuSet) {
+      if (key.startsWith(prefix)) appliedDanmakuSet.delete(key);
+    }
+    appliedQualityMap.delete(sig);
+    speedReapplyCounts.delete(sig);
+  }
+
   function applyAllPrefs(opts = {}) {
     const forceAll = !!opts.force;
     const ctx = opts.ctx !== undefined ? opts.ctx : getActiveVideoContext();
@@ -878,6 +939,7 @@
 
     if (ctx.sig !== lastAppliedSlideSig) {
       lastAppliedSlideSig = ctx.sig;
+      clearSlidePrefCaches(ctx.sig);
     }
 
     const speed = applySpeedPref(ctx, forceAll || !!opts.forceSpeed);
@@ -1152,6 +1214,9 @@
       window.addEventListener('wheel', onWheelVolume, { capture: true, passive: false });
     } else if (!want && wheelListenerAttached) {
       wheelListenerAttached = false;
+      wheelPixelAccum = 0;
+      wheelVolumeLatchUntil = 0;
+      wheelVolumeVideo = null;
       window.removeEventListener('wheel', onWheelVolume, true);
     }
   }
@@ -1234,6 +1299,7 @@
     mouseHoldTimer = 0;
     mouseDownPos = null;
     mouseHoldVideo = null;
+    pendingMouseHold = null;
     suppressContextMenuUntil = 0;
     detachHoldMoveListener();
 
@@ -1265,7 +1331,11 @@
   }
 
   function onPointerDownRightHold(e) {
-    if (e.button !== 2) return;
+    if (e.button !== 2 || e.ctrlKey) return;
+    if ((holdState.active && holdState.trigger === 'key') || keyHoldTimer) {
+      cancelAllHoldTimersAndStop();
+      return;
+    }
     if (!getPrefsFast().holdSpeedEnabled || v2.isSettingsOpen()) return;
 
     const video = getActiveVideo();
@@ -1275,11 +1345,23 @@
     clearTimeout(mouseHoldTimer);
     mouseDownPos = { x: e.clientX, y: e.clientY };
     mouseHoldVideo = video;
+    pendingMouseHold = {
+      target: e.target,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      startedAt: Date.now(),
+      suppressedContextMenu: false,
+    };
     attachHoldMoveListener();
 
     mouseHoldTimer = setTimeout(() => {
       mouseHoldTimer = 0;
+      pendingMouseHold = null;
       if (!mouseHoldVideo || !mouseHoldVideo.isConnected || mouseHoldVideo.paused) {
+        mouseDownPos = null;
+        mouseHoldVideo = null;
         detachHoldMoveListener();
         return;
       }
@@ -1290,9 +1372,20 @@
 
   function onPointerMoveRightHold(e) {
     // Leak-proof recovery if user released right mouse button outside the browser window
-    if (holdState.active && holdState.trigger === 'mouse' && (e.buttons & 2) === 0) {
-      stopHoldSpeed();
-      return;
+    if ((e.buttons & 2) === 0) {
+      if (holdState.active && holdState.trigger === 'mouse') {
+        stopHoldSpeed();
+        return;
+      }
+      if (pendingMouseHold || mouseHoldTimer) {
+        clearTimeout(mouseHoldTimer);
+        mouseHoldTimer = 0;
+        pendingMouseHold = null;
+        mouseDownPos = null;
+        mouseHoldVideo = null;
+        detachHoldMoveListener();
+        return;
+      }
     }
     if (!mouseHoldTimer || !mouseDownPos) return;
     const dx = e.clientX - mouseDownPos.x;
@@ -1300,6 +1393,7 @@
     if (Math.hypot(dx, dy) > 24) {
       clearTimeout(mouseHoldTimer);
       mouseHoldTimer = 0;
+      pendingMouseHold = null;
       mouseDownPos = null;
       mouseHoldVideo = null;
       detachHoldMoveListener();
@@ -1307,7 +1401,15 @@
   }
 
   function onPointerUpRightHold(e) {
-    if (e.button !== 2 && !holdState.active) return;
+    if (e.button !== 2) {
+      if (holdState.active && holdState.trigger === 'mouse' && (e.buttons & 2) === 0) {
+        stopHoldSpeed();
+      }
+      return;
+    }
+
+    const shortClick = pendingMouseHold;
+    pendingMouseHold = null;
     clearTimeout(mouseHoldTimer);
     mouseHoldTimer = 0;
     mouseDownPos = null;
@@ -1317,20 +1419,90 @@
       // Suppress the contextmenu event that Windows fires right on right-button release
       suppressContextMenuUntil = Date.now() + 450;
       stopHoldSpeed({ keepContextMenuSuppress: true });
-    } else {
-      detachHoldMoveListener();
+      return;
+    }
+
+    detachHoldMoveListener();
+
+    // macOS / Linux: right-click released before 220ms after early contextmenu was suppressed ->
+    // replay a synthetic contextmenu (isTrusted === false) so Douyin's custom player menu still opens.
+    if (
+      shortClick &&
+      (shortClick.suppressedContextMenu || IS_MAC) &&
+      !holdState.active &&
+      shortClick.target &&
+      shortClick.target.isConnected
+    ) {
+      try {
+        shortClick.target.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            button: 2,
+            buttons: 0,
+            clientX: shortClick.clientX,
+            clientY: shortClick.clientY,
+            screenX: shortClick.screenX,
+            screenY: shortClick.screenY,
+            view: window,
+          })
+        );
+      } catch (_) {}
     }
   }
 
   function onContextMenuGuard(e) {
-    if ((holdState.active && holdState.trigger === 'mouse') || Date.now() < suppressContextMenuUntil) {
+    if (
+      e.isTrusted &&
+      (pendingMouseHold ||
+        (holdState.active && holdState.trigger === 'mouse') ||
+        Date.now() < suppressContextMenuUntil)
+    ) {
       e.preventDefault();
       e.stopPropagation();
-      if (!holdState.active) suppressContextMenuUntil = 0;
+      if (pendingMouseHold) {
+        pendingMouseHold.suppressedContextMenu = true;
+      }
+      if (!holdState.active && !pendingMouseHold) {
+        suppressContextMenuUntil = 0;
+      }
+      return;
+    }
+    if ((holdState.active && holdState.trigger === 'key') || keyHoldTimer) {
+      cancelAllHoldTimersAndStop();
     }
   }
 
-  // Wheel volume adjustment
+  // Wheel volume adjustment (pixel accumulator + throttled persistence)
+  function writePlayerVolumeStorage(vol, muted) {
+    lastVolumeStorageWriteAt = Date.now();
+    pendingVolumeStorage = null;
+    try {
+      localStorage.setItem('player_volume', String(vol));
+      localStorage.setItem('player_is_mute', muted ? 'true' : 'false');
+    } catch (_) {}
+  }
+
+  function persistPlayerVolume(vol, muted) {
+    const now = Date.now();
+    if (now - lastVolumeStorageWriteAt >= VOLUME_STORAGE_THROTTLE_MS) {
+      clearTimeout(volumeStorageTimer);
+      volumeStorageTimer = 0;
+      writePlayerVolumeStorage(vol, muted);
+      return;
+    }
+    pendingVolumeStorage = { vol, muted };
+    if (!volumeStorageTimer) {
+      const delay = Math.max(20, VOLUME_STORAGE_THROTTLE_MS - (now - lastVolumeStorageWriteAt));
+      volumeStorageTimer = setTimeout(() => {
+        volumeStorageTimer = 0;
+        if (pendingVolumeStorage) {
+          writePlayerVolumeStorage(pendingVolumeStorage.vol, pendingVolumeStorage.muted);
+        }
+      }, delay);
+    }
+  }
+
   function adjustVolume(delta, targetVideo = null) {
     const video = targetVideo instanceof HTMLVideoElement ? targetVideo : getActiveVideo();
     if (!video || !video.isConnected) return null;
@@ -1348,21 +1520,30 @@
       } catch (_) {}
     }
 
-    try {
-      localStorage.setItem('player_volume', String(next));
-      localStorage.setItem('player_is_mute', next === 0 ? 'true' : 'false');
-    } catch (_) {}
+    persistPlayerVolume(next, next === 0);
 
     const pct = Math.round(next * 100);
     v2.showCornerHud(pct === 0 ? '静音 0%' : `音量 ${pct}%`, 1100, { anchorVideo: video });
     return next;
   }
 
+  function normalizeWheelDeltaY(e) {
+    const raw = Number(e.deltaY) || 0;
+    if (e.deltaMode === 1) return raw * 16;
+    if (e.deltaMode === 2) return raw * 100;
+    return raw;
+  }
+
   function onWheelVolume(e) {
-    // Never hijack Ctrl+wheel browser zoom or touchpad pinch-zoom
-    if (e.ctrlKey || e.metaKey) return;
+    // Never hijack Ctrl+wheel browser zoom, pinch-zoom, Cmd+wheel, or Shift+wheel horizontal scroll
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (!getPrefsFast().wheelVolumeEnabled) return;
     if (v2.isSettingsOpen()) return;
+
+    // Never hijack macOS 2-finger horizontal back/forward or photo album swipes
+    const absX = Math.abs(Number(e.deltaX) || 0);
+    const absY = Math.abs(Number(e.deltaY) || 0);
+    if (absX > absY * 1.1) return;
 
     const target = e.target;
     if (target instanceof Element) {
@@ -1389,20 +1570,36 @@
     if (!inRect && !onVolumeControls) return;
 
     const relX = (e.clientX - r.left) / r.width;
-    const isModifier = e.altKey || e.shiftKey;
     const isLeftEdge = relX <= 0.25;
-    const isRightEdge =
-      relX >= 0.78 &&
-      !(target instanceof Element && target.closest('[data-e2e="video-player-share"], [data-e2e="feed-comment-icon"], button'));
+    const now = Date.now();
+    const isLatched = now < wheelVolumeLatchUntil && wheelVolumeVideo === video;
+    const isActiveZone = e.altKey || onVolumeControls || isLeftEdge;
 
-    if (!isModifier && !onVolumeControls && !isLeftEdge && !isRightEdge) return;
-    if (Math.abs(e.deltaY) < 1) return;
+    if (!isActiveZone && !isLatched) return;
 
+    const pxDeltaY = normalizeWheelDeltaY(e);
+    if (pxDeltaY === 0) return;
+
+    // Always capture active/latched vertical wheel so fine <1px trackpad drags & Option-release
+    // momentum tail frames never leak to Douyin's slide switcher
     e.preventDefault();
     e.stopPropagation();
 
-    const dir = e.deltaY < 0 ? 1 : -1;
-    adjustVolume(dir * VOLUME_STEP, video);
+    if (now - wheelVolumeLastEventAt > 220 || wheelVolumeVideo !== video) {
+      wheelPixelAccum = 0;
+    }
+    wheelVolumeLastEventAt = now;
+    wheelVolumeVideo = video;
+    wheelVolumeLatchUntil = now + WHEEL_LATCH_MS;
+
+    // Accumulate upward scroll as positive volume delta (1% per 10px, clamped <= 8% per event)
+    wheelPixelAccum += -pxDeltaY;
+    const rawSteps = Math.trunc(wheelPixelAccum / WHEEL_PX_PER_PERCENT);
+    if (rawSteps === 0) return;
+
+    wheelPixelAccum -= rawSteps * WHEEL_PX_PER_PERCENT;
+    const clampedSteps = Math.max(-WHEEL_MAX_STEP_PCT, Math.min(WHEEL_MAX_STEP_PCT, rawSteps));
+    adjustVolume(clampedSteps * 0.01, video);
   }
 
   // Frame stepping & ±5s micro-scrub
@@ -1444,9 +1641,17 @@
   }
 
   // Unified Keyboard Handler (Shortcuts + Key Hold-to-Speed + Hotkey Pref Sync)
+  function matchesAltLetter(e, letter, code) {
+    const k = typeof e.key === 'string' ? e.key : '';
+    if (k.length === 1 && k.charCodeAt(0) < 128) {
+      return k.toLowerCase() === letter;
+    }
+    return e.code === code;
+  }
+
   function isHoldSpeedKeyEvent(e) {
     if (e.ctrlKey || e.altKey || e.metaKey) return false;
-    if (e.code === 'Backquote') return true;
+    if (e.code === 'Backquote' && !e.shiftKey) return true;
     if (e.key === '>') return true;
     if (e.code === 'ArrowRight' && !e.shiftKey) return true;
     return false;
@@ -1458,14 +1663,14 @@
 
     const prefs = getPrefsFast();
 
-    // 1. Alt+S: One-click clean frame capture (guarded against key repeat & re-entrancy)
+    // 1. Alt/Option+S: One-click clean frame capture (guarded against key repeat & re-entrancy)
     if (
       prefs.frameCaptureEnabled &&
       e.altKey &&
       !e.ctrlKey &&
       !e.metaKey &&
       !e.shiftKey &&
-      (e.code === 'KeyS' || (e.key && e.key.toLowerCase() === 's'))
+      matchesAltLetter(e, 's', 'KeyS')
     ) {
       e.preventDefault();
       e.stopPropagation();
@@ -1474,9 +1679,13 @@
       return;
     }
 
-    // 2. Frame stepping (`,` / `.`) and ±5s micro-scrub (`Shift+ArrowLeft` / `Shift+ArrowRight`)
+    // 2. Frame stepping (`,` / `.`, supporting AZERTY Shift+; -> '.') and ±5s micro-scrub
     if (prefs.frameStepEnabled && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      if (!e.shiftKey && (e.code === 'Comma' || e.key === ',')) {
+      const isCommaStep =
+        e.key === ',' || (!e.shiftKey && e.code === 'Comma' && (!e.key || e.key === '，'));
+      const isPeriodStep =
+        e.key === '.' || (!e.shiftKey && e.code === 'Period' && (!e.key || e.key === '。'));
+      if (isCommaStep) {
         const video = getActiveVideo();
         if (video) {
           e.preventDefault();
@@ -1485,7 +1694,7 @@
           return;
         }
       }
-      if (!e.shiftKey && (e.code === 'Period' || e.key === '.')) {
+      if (isPeriodStep) {
         const video = getActiveVideo();
         if (video) {
           e.preventDefault();
@@ -1654,6 +1863,9 @@
 
     v2.bus.onModalChange((snap) => {
       const ctx = snap.videoCtx;
+      if (!snap.isModal && !ctx) {
+        lastAppliedSlideSig = '';
+      }
       syncCaptureDockButton(ctx);
       syncSpeedDockButton(ctx);
       if (ctx) schedulePrefSync(120, false);

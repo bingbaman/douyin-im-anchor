@@ -5,11 +5,241 @@
   if (API.v2) return;
 
   const PREFS_STORAGE_KEY = 'dy_companion_v2_prefs_v1';
+  const PINNED_FRIENDS_STORAGE_KEY = 'dy_companion_v2_pinned_friends_v1';
   const RECENT_FRIENDS_STORAGE_KEY = 'dy_companion_v2_recent_friends_v1';
   const CLEAN_UI_SNAPSHOT_KEY = 'dy_companion_v2_clean_snapshot_v1';
   const CLEAN_UI_KEYS = ['cleanDownloadPrompt', 'cleanHotSearch', 'cleanShopPromo', 'cleanSidebarExtra'];
   const MAX_RECENT_FRIENDS = 20;
   const MAX_PINNED_FRIENDS = 12;
+
+  // Platform & shared cross-module runtime helpers (v2.3)
+  const IS_MAC = /(Mac|iPhone|iPad|iPod)/i.test(
+    navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || ''
+  );
+  const ALT_KEY_LABEL = IS_MAC ? 'Option' : 'Alt';
+  const ALT_SHORT = IS_MAC ? '⌥' : 'Alt+';
+  const PASTE_KEY_LABEL = IS_MAC ? '⌘V' : 'Ctrl+V';
+
+  let cachedFiberKey = '';
+  let lastTypingActivityTs = 0;
+
+  function getUiMountRoot() {
+    const fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    if (fs && fs.nodeType === 1 && typeof fs.appendChild === 'function') {
+      return fs;
+    }
+    return document.body || document.documentElement;
+  }
+
+  function notifyTypingActivity(ts) {
+    const now = typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+    if (now > lastTypingActivityTs) lastTypingActivityTs = now;
+    return lastTypingActivityTs;
+  }
+
+  function getLastTypingActivityTs() {
+    return lastTypingActivityTs;
+  }
+
+  // Safe, non-sensitive per-account scope key (isolates contact caches on shared browsers;
+  // inspects ONLY public DOM/fiber uid/sec_uid/short_id — never reads auth credentials or cookies).
+  const SEC_UID_PATH_RE = /\/user\/(MS4w[A-Za-z0-9_-]{8,120})/i;
+  const SEC_UID_VAL_RE = /^MS4w[A-Za-z0-9_-]{8,120}$/;
+  const NUMERIC_UID_RE = /^\d{5,22}$/;
+  const SHORT_UID_RE = /^[A-Za-z0-9._-]{3,32}$/;
+  const SELF_SCOPE_CONTAINER_SELECTOR =
+    'header, #douyin-header, [data-e2e="douyin-navigation"], [data-e2e="user-info"], [data-e2e="douyin-header-avatar"], [data-e2e="im-entry"]';
+  const ACCOUNT_SCOPE_TTL_MS = 4000;
+
+  let cachedAccountScopeKey = 'default';
+  let accountScopeResolved = false;
+  let accountScopeLastCheckTs = 0;
+  let storageInitialized = false;
+  const accountScopeListeners = new Set();
+
+  function hashAccountScopeId(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return 'default';
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= ch + (i & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    const p1 = (h1 >>> 0).toString(36).padStart(7, '0');
+    const p2 = (h2 >>> 0).toString(36).padStart(6, '0');
+    return `u_${p1}${p2}`.slice(0, 15);
+  }
+
+  function extractSafeUserIdFromObj(obj, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 2) return null;
+    if (obj.isLogin === false || obj.is_login === false || obj.loggedIn === false) return null;
+    const secCandidates = [obj.secUid, obj.sec_uid];
+    for (let i = 0; i < secCandidates.length; i++) {
+      const v = secCandidates[i];
+      if (typeof v === 'string' && SEC_UID_VAL_RE.test(v.trim())) {
+        return `sec:${v.trim()}`;
+      }
+    }
+    const uidCandidates = [obj.uid, obj.user_id, obj.userId];
+    for (let i = 0; i < uidCandidates.length; i++) {
+      const v = uidCandidates[i];
+      if (v !== null && v !== undefined) {
+        const s = String(v).trim();
+        if (NUMERIC_UID_RE.test(s) && s !== '0') return `uid:${s}`;
+      }
+    }
+    const shortCandidates = [obj.shortId, obj.short_id];
+    for (let i = 0; i < shortCandidates.length; i++) {
+      const v = shortCandidates[i];
+      if (v !== null && v !== undefined) {
+        const s = String(v).trim();
+        if (SHORT_UID_RE.test(s) && s !== '0') return `sid:${s}`;
+      }
+    }
+    if (depth < 2) {
+      const nestedKeys = ['userInfo', 'currentUser', 'selfInfo', 'loginUser', 'accountInfo', 'myInfo', 'selfUser'];
+      for (let i = 0; i < nestedKeys.length; i++) {
+        const sub = obj[nestedKeys[i]];
+        if (sub && typeof sub === 'object') {
+          const found = extractSafeUserIdFromObj(sub, depth + 1);
+          if (found) return found;
+        }
+      }
+    }
+    return null;
+  }
+
+  function detectRawAccountId() {
+    // 1. Safe self-profile links & attributes strictly inside header/nav/user-info containers
+    try {
+      const containers = document.querySelectorAll(SELF_SCOPE_CONTAINER_SELECTOR);
+      for (let i = 0; i < containers.length; i++) {
+        const c = containers[i];
+        if (!c || !c.isConnected) continue;
+        if (c.getAttribute) {
+          const selfSec = c.getAttribute('data-sec-uid');
+          if (selfSec && SEC_UID_VAL_RE.test(selfSec.trim())) return `sec:${selfSec.trim()}`;
+          const selfUid = c.getAttribute('data-user-id') || c.getAttribute('data-uid');
+          if (selfUid && NUMERIC_UID_RE.test(selfUid.trim()) && selfUid.trim() !== '0') {
+            return `uid:${selfUid.trim()}`;
+          }
+        }
+        const links = c.querySelectorAll('a[href*="/user/MS4w"]');
+        for (let j = 0; j < links.length; j++) {
+          const href = links[j].getAttribute('href') || '';
+          const m = href.match(SEC_UID_PATH_RE);
+          if (m && m[1]) return `sec:${m[1]}`;
+        }
+      }
+    } catch (_) {}
+
+    // 2. Safe React Fiber inspection on self-UI roots (bounded upward walk, non-sensitive IDs only)
+    try {
+      const fiberRoots = [];
+      const selectors = [
+        '[data-e2e="user-info"]',
+        '[data-e2e="douyin-header-avatar"]',
+        'header',
+        '[data-e2e="douyin-navigation"]',
+        '[data-e2e="im-entry"]',
+        '[data-e2e="im-dialog"]',
+      ];
+      for (let i = 0; i < selectors.length; i++) {
+        const el = document.querySelector(selectors[i]);
+        if (el && el.isConnected) fiberRoots.push(el);
+      }
+      for (let r = 0; r < fiberRoots.length; r++) {
+        let f = getReactFiber(fiberRoots[r]);
+        for (let step = 0; step < 24 && f; step++, f = f.return) {
+          const props = f.memoizedProps;
+          if (!props || typeof props !== 'object') continue;
+          const userContainers = [
+            props.userInfo,
+            props.currentUser,
+            props.selfInfo,
+            props.loginUser,
+            props.accountInfo,
+            props.myInfo,
+            props.selfUser,
+          ];
+          for (let k = 0; k < userContainers.length; k++) {
+            const found = extractSafeUserIdFromObj(userContainers[k], 0);
+            if (found) return found;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 3. IM message list self-sender fallback (e.g. chat.douyin.com without top header avatar link)
+    try {
+      const imList = getImListFast();
+      if (imList && typeof API.getInternals === 'function') {
+        const internals = API.getInternals(imList);
+        const sy = internals?.syProps;
+        if (sy && typeof sy === 'object') {
+          const direct = sy.selfId ?? sy.selfUid ?? sy.currentUserId ?? sy.userId;
+          if (direct !== null && direct !== undefined) {
+            const s = String(direct).trim();
+            if (NUMERIC_UID_RE.test(s) && s !== '0') return `uid:${s}`;
+          }
+          if (Array.isArray(sy.rows)) {
+            const lim = Math.min(sy.rows.length, 24);
+            for (let i = 0; i < lim; i++) {
+              const row = sy.rows[i];
+              if (row && row.isFromMe === true && row.sender !== undefined && row.sender !== null) {
+                const s = String(row.sender).trim();
+                if (NUMERIC_UID_RE.test(s) && s !== '0') return `uid:${s}`;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return null;
+  }
+
+  function getScopedPinnedFriendsKey(scope = cachedAccountScopeKey) {
+    return `${PINNED_FRIENDS_STORAGE_KEY}:${scope || 'default'}`;
+  }
+
+  function getScopedRecentFriendsKey(scope = cachedAccountScopeKey) {
+    return `${RECENT_FRIENDS_STORAGE_KEY}:${scope || 'default'}`;
+  }
+
+  function getAccountScopeKey(opts = {}) {
+    const force = !!(opts && opts.force);
+    const now = Date.now();
+    if (!force && accountScopeResolved && now - accountScopeLastCheckTs < ACCOUNT_SCOPE_TTL_MS) {
+      return cachedAccountScopeKey;
+    }
+    const rawId = detectRawAccountId();
+    const nextKey = rawId ? hashAccountScopeId(rawId) : 'default';
+    accountScopeResolved = true;
+    accountScopeLastCheckTs = now;
+    if (nextKey !== cachedAccountScopeKey) {
+      const prevKey = cachedAccountScopeKey;
+      cachedAccountScopeKey = nextKey;
+      if (storageInitialized) {
+        syncContactsForAccountScope(nextKey, prevKey);
+      }
+    }
+    return cachedAccountScopeKey;
+  }
+
+  function invalidateAccountScope() {
+    accountScopeLastCheckTs = 0;
+  }
+
+  function onAccountScopeChange(fn) {
+    if (typeof fn !== 'function') return () => {};
+    accountScopeListeners.add(fn);
+    return () => accountScopeListeners.delete(fn);
+  }
 
   const DEFAULT_PREFS = Object.freeze({
     // Feature 1: 好友视频「已看」轻标记
@@ -166,55 +396,138 @@
     };
   }
 
+  function parseRecentFriendsArray(parsed) {
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < parsed.length; i++) {
+      const clean = sanitizeFriendEntry(parsed[i]);
+      if (!clean) continue;
+      if (seen.has(clean.convId)) continue;
+      seen.add(clean.convId);
+      out.push({
+        ...clean,
+        updatedAt: Number(parsed[i].updatedAt) || Date.now(),
+      });
+      if (out.length >= MAX_RECENT_FRIENDS) break;
+    }
+    return out;
+  }
+
+  function saveGeneralPrefs(p) {
+    try {
+      // Never persist sensitive account contacts in the unscoped prefs key
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...p, pinnedFriends: [] }));
+    } catch (_) {}
+  }
+
+  function savePinnedFriends(list, scope = cachedAccountScopeKey) {
+    try {
+      localStorage.setItem(getScopedPinnedFriendsKey(scope), JSON.stringify(sanitizePinnedList(list)));
+    } catch (_) {}
+  }
+
+  function loadPinnedFriends(scope = cachedAccountScopeKey) {
+    const scopedKey = getScopedPinnedFriendsKey(scope);
+    try {
+      const scopedRaw = localStorage.getItem(scopedKey);
+      if (scopedRaw !== null) {
+        return sanitizePinnedList(JSON.parse(scopedRaw));
+      }
+    } catch (_) {}
+
+    // One-time safe migration from legacy v2.2 unscoped PREFS_STORAGE_KEY.pinnedFriends:
+    // ONLY migrate into an authenticated account scope (never leak into anonymous 'default')
+    // and scrub legacy unscoped pinnedFriends immediately after migration.
+    if (scope && scope !== 'default') {
+      try {
+        const legacyRaw = localStorage.getItem(PREFS_STORAGE_KEY);
+        if (legacyRaw) {
+          const legacyParsed = JSON.parse(legacyRaw);
+          if (legacyParsed && Array.isArray(legacyParsed.pinnedFriends) && legacyParsed.pinnedFriends.length > 0) {
+            const migrated = sanitizePinnedList(legacyParsed.pinnedFriends);
+            savePinnedFriends(migrated, scope);
+            saveGeneralPrefs(sanitizePrefs({ ...legacyParsed, pinnedFriends: [] }));
+            return migrated;
+          }
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
   function loadPrefs() {
+    let base = sanitizePrefs(DEFAULT_PREFS);
     try {
       const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-      if (raw) return sanitizePrefs(JSON.parse(raw));
-    } catch (_) {}
-    return sanitizePrefs(DEFAULT_PREFS);
-  }
-
-  function savePrefs(p) {
-    try {
-      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(p));
-    } catch (_) {}
-  }
-
-  function loadRecentFriends() {
-    try {
-      const raw = localStorage.getItem(RECENT_FRIENDS_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      const out = [];
-      const seen = new Set();
-      for (let i = 0; i < parsed.length; i++) {
-        const clean = sanitizeFriendEntry(parsed[i]);
-        if (!clean) continue;
-        if (seen.has(clean.convId)) continue;
-        seen.add(clean.convId);
-        out.push({
-          ...clean,
-          updatedAt: Number(parsed[i].updatedAt) || Date.now(),
-        });
-        if (out.length >= MAX_RECENT_FRIENDS) break;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        base = sanitizePrefs({ ...parsed, pinnedFriends: [] });
       }
-      return out;
-    } catch (_) {
-      return [];
-    }
+    } catch (_) {}
+    base.pinnedFriends = loadPinnedFriends(cachedAccountScopeKey);
+    return base;
   }
 
-  function saveRecentFriends(list) {
+  function loadRecentFriends(scope = cachedAccountScopeKey) {
+    const scopedKey = getScopedRecentFriendsKey(scope);
     try {
-      localStorage.setItem(RECENT_FRIENDS_STORAGE_KEY, JSON.stringify(list));
+      const raw = localStorage.getItem(scopedKey);
+      if (raw !== null) {
+        return parseRecentFriendsArray(JSON.parse(raw));
+      }
+    } catch (_) {}
+
+    // One-time safe migration from legacy v2.2 unscoped RECENT_FRIENDS_STORAGE_KEY:
+    // ONLY migrate into an authenticated account scope and delete the legacy unscoped key.
+    if (scope && scope !== 'default') {
+      try {
+        const legacyRaw = localStorage.getItem(RECENT_FRIENDS_STORAGE_KEY);
+        if (legacyRaw) {
+          const migrated = parseRecentFriendsArray(JSON.parse(legacyRaw));
+          saveRecentFriends(migrated, scope);
+          localStorage.removeItem(RECENT_FRIENDS_STORAGE_KEY);
+          return migrated;
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  function saveRecentFriends(list, scope = cachedAccountScopeKey) {
+    try {
+      localStorage.setItem(getScopedRecentFriendsKey(scope), JSON.stringify(list));
     } catch (_) {}
   }
 
+  // Initialize initial account scope before loading scoped contact caches
+  getAccountScopeKey({ force: true });
   let currentPrefs = loadPrefs();
-  let recentFriends = loadRecentFriends();
+  let recentFriends = loadRecentFriends(cachedAccountScopeKey);
+  storageInitialized = true;
   const prefListeners = new Set();
   const friendListeners = new Set();
+
+  function syncContactsForAccountScope(nextScope, prevScope) {
+    const nextPinned = loadPinnedFriends(nextScope);
+    const nextRecent = loadRecentFriends(nextScope);
+    const prevRecent = recentFriends;
+    recentFriends = nextRecent;
+
+    if (!arePrefValuesEqual(currentPrefs.pinnedFriends, nextPinned)) {
+      const prevPrefs = currentPrefs;
+      currentPrefs = { ...currentPrefs, pinnedFriends: nextPinned };
+      notifyPrefListeners(currentPrefs, ['pinnedFriends'], prevPrefs);
+    }
+    if (!arePrefValuesEqual(prevRecent, nextRecent)) {
+      notifyFriendListeners();
+    }
+    for (const fn of accountScopeListeners) {
+      try {
+        fn(nextScope, prevScope);
+      } catch (_) {}
+    }
+  }
 
   function arePrefValuesEqual(a, b) {
     if (a === b) return true;
@@ -289,10 +602,15 @@
       try {
         const header = document.querySelector('header');
         if (header) {
-          const headerSig = `${header.childElementCount}|${p.cleanDownloadPrompt ? 1 : 0}|${p.cleanShopPromo ? 1 : 0}`;
+          const descCount = header.querySelectorAll('a, button, [data-e2e]').length;
+          const candidates = header.querySelectorAll('[data-e2e="something-button"]');
+          let candTextLen = 0;
+          for (let i = 0; i < candidates.length; i++) {
+            candTextLen += (candidates[i].textContent || '').trim().length;
+          }
+          const headerSig = `${header.childElementCount}|${descCount}|${candidates.length}|${candTextLen}|${p.cleanDownloadPrompt ? 1 : 0}|${p.cleanShopPromo ? 1 : 0}`;
           if (force || headerSig !== lastScannedHeaderSig) {
             lastScannedHeaderSig = headerSig;
-            const candidates = header.querySelectorAll('[data-e2e="something-button"]');
             for (let i = 0; i < candidates.length; i++) {
               const item = candidates[i];
               const txt = (item.textContent || '').replace(/\s+/g, '').trim();
@@ -413,7 +731,7 @@
       lastScannedNavSig = '';
       lastScannedHeaderSig = '';
     }
-    if (cleanScanTimer) return;
+    if (document.hidden || cleanScanTimer) return;
     cleanScanTimer = setTimeout(() => {
       cleanScanTimer = 0;
       if (!document.hidden) scanCleanUiTargets({ force });
@@ -530,6 +848,7 @@
 
   function updatePrefs(patch) {
     if (!patch || typeof patch !== 'object') return getPrefs();
+    if ('pinnedFriends' in patch) getAccountScopeKey();
     const prev = currentPrefs;
     const next = sanitizePrefs({ ...prev, ...patch });
     const changedKeys = [];
@@ -540,7 +859,10 @@
     }
     if (!changedKeys.length) return getPrefs();
     currentPrefs = next;
-    savePrefs(currentPrefs);
+    const pinnedChanged = changedKeys.includes('pinnedFriends');
+    const generalChanged = changedKeys.some((k) => k !== 'pinnedFriends');
+    if (generalChanged) saveGeneralPrefs(currentPrefs);
+    if (pinnedChanged) savePinnedFriends(currentPrefs.pinnedFriends, cachedAccountScopeKey);
     if (changedKeys.some((k) => CLEAN_UI_KEYS.includes(k)) && isAnyCleanUiEnabled(currentPrefs)) {
       saveCleanUiSnapshot(currentPrefs);
     }
@@ -588,10 +910,12 @@
   }
 
   function getRecentFriends() {
+    getAccountScopeKey();
     return recentFriends.map((f) => ({ ...f }));
   }
 
   function recordRecentFriend(entry) {
+    const scope = getAccountScopeKey();
     const clean = sanitizeFriendEntry(entry);
     if (!clean) return false;
     const now = Number(entry?.updatedAt) || Date.now();
@@ -619,7 +943,7 @@
     nextList.unshift(merged);
     if (nextList.length > MAX_RECENT_FRIENDS) nextList.length = MAX_RECENT_FRIENDS;
     recentFriends = nextList;
-    saveRecentFriends(recentFriends);
+    saveRecentFriends(recentFriends, scope);
 
     // Keep pinned friend avatar/name fresh without colliding two distinct friends who share a name
     const mergedIsSynthetic = merged.convId.startsWith('name:');
@@ -644,16 +968,19 @@
   }
 
   function getPinnedFriends() {
+    getAccountScopeKey();
     return currentPrefs.pinnedFriends.map((f) => ({ ...f }));
   }
 
   function isFriendPinned(convIdOrName) {
     if (!convIdOrName) return false;
+    getAccountScopeKey();
     const key = String(convIdOrName).trim();
     return currentPrefs.pinnedFriends.some((f) => f.convId === key || f.name === key);
   }
 
   function togglePinFriend(entry) {
+    getAccountScopeKey();
     const clean = sanitizeFriendEntry(entry);
     if (!clean) return false;
     const list = currentPrefs.pinnedFriends.map((f) => ({ ...f }));
@@ -676,6 +1003,7 @@
 
   function removePinnedFriend(convIdOrName) {
     if (!convIdOrName) return false;
+    getAccountScopeKey();
     const key = String(convIdOrName).trim();
     const next = currentPrefs.pinnedFriends.filter((f) => f.convId !== key && f.name !== key);
     if (next.length === currentPrefs.pinnedFriends.length) return false;
@@ -683,12 +1011,14 @@
     return true;
   }
 
-  // Cross-tab sync
+  // Cross-tab sync (general prefs + account-scoped contact caches)
   window.addEventListener('storage', (e) => {
+    const scope = getAccountScopeKey();
     if (e.key === PREFS_STORAGE_KEY && e.newValue) {
       try {
         const prev = currentPrefs;
-        const next = sanitizePrefs(JSON.parse(e.newValue));
+        const parsed = JSON.parse(e.newValue);
+        const next = sanitizePrefs({ ...parsed, pinnedFriends: prev.pinnedFriends });
         const changedKeys = Object.keys(DEFAULT_PREFS).filter((k) => !arePrefValuesEqual(prev[k], next[k]));
         if (changedKeys.length) {
           currentPrefs = next;
@@ -696,8 +1026,15 @@
           notifyPrefListeners(currentPrefs, changedKeys, prev);
         }
       } catch (_) {}
-    } else if (e.key === RECENT_FRIENDS_STORAGE_KEY) {
-      recentFriends = loadRecentFriends();
+    } else if (e.key === getScopedPinnedFriendsKey(scope)) {
+      const nextPinned = loadPinnedFriends(scope);
+      if (!arePrefValuesEqual(currentPrefs.pinnedFriends, nextPinned)) {
+        const prev = currentPrefs;
+        currentPrefs = { ...currentPrefs, pinnedFriends: nextPinned };
+        notifyPrefListeners(currentPrefs, ['pinnedFriends'], prev);
+      }
+    } else if (e.key === getScopedRecentFriendsKey(scope)) {
+      recentFriends = loadRecentFriends(scope);
       notifyFriendListeners();
     }
   });
@@ -710,7 +1047,6 @@
   // =========================================================
 
   const customAwemeExtractors = [];
-  let cachedFiberKey = '';
 
   function getReactFiber(el) {
     if (!el) return null;
@@ -947,10 +1283,10 @@
   }
 
   function isCommentDrawerOpen(opts = {}) {
-    if (opts instanceof Element) {
+    if (opts && opts.nodeType === 1) {
       return probeCommentDrawer(opts, false).open;
     }
-    const scope = opts && opts.scope instanceof Element ? opts.scope : document;
+    const scope = opts && opts.scope && opts.scope.nodeType === 1 ? opts.scope : document;
     const excludeModal = !!(opts && opts.excludeModal);
     return probeCommentDrawer(scope, excludeModal).open;
   }
@@ -1175,16 +1511,34 @@
     return null;
   }
 
-  function extractAwemeIdFromUrl(href = window.location.href) {
+  function extractAwemeIdFromUrl(href = window.location.href, opts = {}) {
     if (!href) return null;
-    const patterns = [
-      /[?&](?:modal_id|aweme_id|item_id)=(\d{15,22})/,
-      /\/(?:video|note)\/(\d{15,22})/,
-    ];
-    for (let i = 0; i < patterns.length; i++) {
-      const m = href.match(patterns[i]);
-      if (m && isValidAwemeId(m[1])) return m[1];
-    }
+    const queryOnly = !!(opts && opts.queryOnly);
+    const queryMatch = href.match(/[?&](?:modal_id|aweme_id|item_id)=(\d{15,22})/);
+    if (queryMatch && isValidAwemeId(queryMatch[1])) return queryMatch[1];
+    if (queryOnly) return null;
+    const pathMatch = href.match(/\/(?:video|note)\/(\d{15,22})/);
+    if (pathMatch && isValidAwemeId(pathMatch[1])) return pathMatch[1];
+    return null;
+  }
+
+  function extractAwemeIdFromFiber(startNode, maxSteps = 28) {
+    if (!startNode) return null;
+    try {
+      let f = getReactFiber(startNode);
+      for (let step = 0; step < maxSteps && f; step++, f = f.return) {
+        const fromProps = extractAwemeIdFromObject(f.memoizedProps, 0);
+        if (fromProps) return fromProps;
+        if (f.key && isValidAwemeId(f.key)) return String(f.key).trim();
+      }
+    } catch (_) {}
+    try {
+      const fiberItem = findFiberItem(startNode, { steps: Math.min(maxSteps, 24) });
+      if (fiberItem) {
+        const fromItem = extractAwemeIdFromObject(fiberItem, 0);
+        if (fromItem) return fromItem;
+      }
+    } catch (_) {}
     return null;
   }
 
@@ -1235,6 +1589,8 @@
 
   function extractAwemeId(videoEl) {
     const target = videoEl || getActiveVideo();
+    const modalRoot = getModalRoot();
+    const inModal = target && target.isConnected ? isVideoInModal(target) : !!modalRoot;
 
     // 1. Custom registered extractors
     for (let i = customAwemeExtractors.length - 1; i >= 0; i--) {
@@ -1244,24 +1600,27 @@
       } catch (_) {}
     }
 
-    // 2. Active slide / modal DOM verified attributes & classes
+    // 2. Active slide / modal DOM verified attributes & classes (modal DOM & Fiber ALWAYS precede URL!)
     if (target && target.isConnected) {
-      const inModal = isVideoInModal(target);
       const slide = target.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]');
 
-      if (slide) {
+      if (slide && (!inModal || !modalRoot || modalRoot.contains(slide))) {
         const fromScope = extractAwemeIdFromScope(slide);
         if (fromScope) return fromScope;
       }
 
-      if (inModal) {
-        const modalId = extractAwemeIdFromUrl(window.location.href);
-        if (modalId) return modalId;
+      if (inModal && modalRoot) {
+        const activeInModal = modalRoot.querySelector('[data-e2e="feed-active-video"]');
+        const fromModalScope =
+          (activeInModal ? extractAwemeIdFromScope(activeInModal) : null) ||
+          extractAwemeIdFromScope(modalRoot);
+        if (fromModalScope) return fromModalScope;
       }
 
       const attrNames = ['data-e2e-vid', 'data-e2e-aweme-id', 'data-aweme-id', 'data-item-id', 'data-vid', 'data-group-id'];
+      const stopBoundary = inModal && modalRoot ? modalRoot.parentElement : document.body;
       let cur = target;
-      for (let d = 0; d < 14 && cur && cur !== document.body; d++, cur = cur.parentElement) {
+      for (let d = 0; d < 14 && cur && cur !== stopBoundary && cur !== document.body; d++, cur = cur.parentElement) {
         if (cur.getAttribute) {
           for (let a = 0; a < attrNames.length; a++) {
             const val = cur.getAttribute(attrNames[a]);
@@ -1272,24 +1631,32 @@
         if (fromCls) return fromCls;
       }
 
-      // 3. React Fiber walk up from active slide / video
-      try {
-        let f = getReactFiber(slide || target);
-        for (let step = 0; step < 28 && f; step++, f = f.return) {
-          const fromProps = extractAwemeIdFromObject(f.memoizedProps, 0);
-          if (fromProps) return fromProps;
-          if (f.key && isValidAwemeId(f.key)) return String(f.key).trim();
-        }
-      } catch (_) {}
+      // 3. React Fiber walk up from active slide / video / modal (BEFORE any URL fallback)
+      const fromFiber = extractAwemeIdFromFiber(slide || target, 28);
+      if (fromFiber) return fromFiber;
+      if (inModal && modalRoot) {
+        const activeInModal = modalRoot.querySelector('[data-e2e="feed-active-video"]');
+        const fromModalFiber =
+          (activeInModal && activeInModal !== slide ? extractAwemeIdFromFiber(activeInModal, 24) : null) ||
+          extractAwemeIdFromFiber(modalRoot, 24);
+        if (fromModalFiber) return fromModalFiber;
+      }
+
+      // 4. URL fallback: during modal state ONLY match query params (?modal_id=/aweme_id=/item_id=),
+      //    NEVER background pathname /video/:id or /note/:id!
+      return extractAwemeIdFromUrl(window.location.href, { queryOnly: inModal });
     }
 
-    // 4. Fallback for photo-album modal slide attr & URL (?modal_id= / /video/<id> / /note/<id>)
-    if (!target) {
-      const modalRoot = getModalRoot();
-      if (modalRoot) {
-        const fromModal = extractAwemeIdFromScope(modalRoot);
-        if (fromModal) return fromModal;
-      }
+    // 5. Fallback for photo-album modal (DOM -> Fiber -> query-only URL) & non-modal URL
+    if (modalRoot) {
+      const activeInModal = modalRoot.querySelector('[data-e2e="feed-active-video"]');
+      const fromModal =
+        (activeInModal ? extractAwemeIdFromScope(activeInModal) : null) ||
+        extractAwemeIdFromScope(modalRoot) ||
+        (activeInModal ? extractAwemeIdFromFiber(activeInModal, 24) : null) ||
+        extractAwemeIdFromFiber(modalRoot, 24);
+      if (fromModal) return fromModal;
+      return extractAwemeIdFromUrl(window.location.href, { queryOnly: true });
     }
     return extractAwemeIdFromUrl(window.location.href);
   }
@@ -1311,11 +1678,14 @@
   const awemeIdMemo = new WeakMap(); // (video|slideRoot) -> { href, src, dataVid, slideRoot, awemeId, ts }
   const durationMemo = new WeakMap(); // video -> { sig, dur }
 
+  const BUS_IDLE_PAUSE_TICKS = 3;
   let busReady = false;
   let busSeq = 0;
   let lastSnapshot = null;
   let busHeartbeatTimer = 0;
   let busLastTickTs = performance.now();
+  let busConsecutiveIdleTicks = 0;
+  let busPausedForIdle = false;
   let busObserver = null;
   let busMutTimer = 0;
   let busPendingMutFlags = 0;
@@ -1342,12 +1712,18 @@
 
   function getImListFast() {
     const fast = document.getElementsByClassName('messageMessageListlist');
-    if (fast.length > 0 && fast[0].isConnected) return fast[0];
+    let fallback = null;
+    for (let i = 0; i < fast.length; i++) {
+      const el = fast[i];
+      if (!el || !el.isConnected) continue;
+      if (el.offsetWidth > 0 && el.offsetHeight > 0) return el;
+      if (!fallback) fallback = el;
+    }
     if (typeof API.getPrimaryList === 'function') {
       const l = API.getPrimaryList();
       if (l && l.isConnected) return l;
     }
-    return null;
+    return fallback;
   }
 
   function findMainSlideList() {
@@ -1408,16 +1784,18 @@
 
     let id = null;
     if (isModal) {
+      // Modal DOM & modal React Fiber ALWAYS take priority; URL fallback is strictly query-param only
+      // (NEVER match background pathname /video/:id or /note/:id!).
       const activeInModal = modalRoot?.querySelector?.('[data-e2e="feed-active-video"]');
       id =
-        extractAwemeIdFromScope(activeInModal || modalRoot) ||
-        extractAwemeIdFromUrl(href) ||
-        (video ? extractAwemeId(video) : null);
-      if (!id && activeInModal) {
-        const fiberItem = findFiberItem(activeInModal, { steps: 20 });
-        const fid = fiberItem?.awemeId || fiberItem?.aweme_id || fiberItem?.itemId;
-        if (isValidAwemeId(fid)) id = String(fid).trim();
-      }
+        (activeInModal ? extractAwemeIdFromScope(activeInModal) : null) ||
+        (slideRoot && slideRoot !== activeInModal ? extractAwemeIdFromScope(slideRoot) : null) ||
+        extractAwemeIdFromScope(modalRoot) ||
+        (video ? extractAwemeId(video) : null) ||
+        (activeInModal ? extractAwemeIdFromFiber(activeInModal, 24) : null) ||
+        (slideRoot && slideRoot !== activeInModal ? extractAwemeIdFromFiber(slideRoot, 24) : null) ||
+        extractAwemeIdFromFiber(modalRoot, 24) ||
+        extractAwemeIdFromUrl(href, { queryOnly: true });
     } else if (video) {
       id = extractAwemeId(video);
     } else if (slideRoot) {
@@ -1640,9 +2018,30 @@
     return refreshSnapshot(opts.reason || 'query', !!opts.force);
   }
 
+  function isBusIdleSnapshot(snap) {
+    if (!snap) return true;
+    if (snap.video || snap.isModal || snap.imList) return false;
+    const topVis = !!(dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden'));
+    const botVis = !!(dockBottomEl && dockBottomEl.isConnected && !dockBottomEl.classList.contains('is-hidden'));
+    if (topVis || botVis) return false;
+    return true;
+  }
+
+  function wakeBusFromIdle() {
+    busConsecutiveIdleTicks = 0;
+    if (document.hidden) return;
+    if (busPausedForIdle) {
+      busPausedForIdle = false;
+      startBusHeartbeat();
+    } else if (busReady && !busHeartbeatTimer) {
+      startBusHeartbeat();
+    }
+  }
+
   function invalidateBus(reason = 'invalidate') {
     lastSnapshot = null;
     if (!document.hidden) {
+      wakeBusFromIdle();
       scheduleBusRefresh(0, reason);
     }
   }
@@ -1652,6 +2051,7 @@
       busDirtyWhileHidden = true;
       return;
     }
+    wakeBusFromIdle();
     if (busRefreshTimer && delayMs > 0) return;
     clearTimeout(busRefreshTimer);
     busRefreshTimer = setTimeout(() => {
@@ -1683,7 +2083,15 @@
     ) {
       flags |= MUT_CLEAN_UI;
     }
-    if (n.childElementCount > 0) {
+    if (
+      n.childElementCount > 0 ||
+      n.tagName === 'VIDEO' ||
+      e2e === 'modal-video-container' ||
+      e2e === 'feed-active-video' ||
+      e2e === 'feed-item' ||
+      e2e === 'slideList' ||
+      cls.includes('modalPlayer')
+    ) {
       flags |= MUT_SLIDE;
     }
     return flags;
@@ -1694,6 +2102,9 @@
     const flags = busPendingMutFlags;
     busPendingMutFlags = 0;
     if (!flags || document.hidden) return;
+    if ((flags & (MUT_CLEAN_UI | MUT_IM)) !== 0) {
+      getAccountScopeKey({ force: true });
+    }
     const snap = refreshSnapshot('mutation');
     for (const entry of domMutationListeners) {
       if ((flags & entry.mask) !== 0) {
@@ -1714,15 +2125,16 @@
     for (let i = 0; i < mutations.length; i++) {
       const m = mutations[i];
       const t = m.target;
-      if (t instanceof Element && isInsideCompanionUi(t)) continue;
+      const tIsEl = !!(t && t.nodeType === 1);
+      if (tIsEl && isInsideCompanionUi(t)) continue;
       if (m.type === 'attributes') {
         flags |= MUT_SLIDE;
-        if (t instanceof Element) {
+        if (tIsEl) {
           flags |= classifyNodeForMutFlags(t);
         }
         continue;
       }
-      if (t instanceof Element) {
+      if (tIsEl) {
         if (t.tagName === 'HEADER' || t.closest('header, [data-e2e="douyin-navigation"], [data-e2e="video-info"]')) {
           flags |= MUT_CLEAN_UI;
         }
@@ -1744,6 +2156,7 @@
       }
     }
     if (!flags) return;
+    wakeBusFromIdle();
     busPendingMutFlags |= flags;
     if (!busMutTimer) {
       busMutTimer = setTimeout(flushBusMutations, 160);
@@ -1751,12 +2164,25 @@
   }
 
   function runBusTick(reason = 'tick') {
-    if (document.hidden) return;
+    if (document.hidden) {
+      stopBusHeartbeat();
+      return;
+    }
     const now = performance.now();
     const dtSec = Math.max(0, Math.min(2.0, (now - busLastTickTs) / 1000));
     busLastTickTs = now;
     const snap = refreshSnapshot(reason);
     safeInvokeSet(tickListeners, snap, { dtSec, reason });
+    if (isBusIdleSnapshot(snap)) {
+      busConsecutiveIdleTicks++;
+      if (busConsecutiveIdleTicks > BUS_IDLE_PAUSE_TICKS) {
+        busPausedForIdle = true;
+        stopBusHeartbeat();
+      }
+    } else {
+      busConsecutiveIdleTicks = 0;
+      busPausedForIdle = false;
+    }
   }
 
   function startBusHeartbeat() {
@@ -1784,6 +2210,7 @@
         durationMemo.delete(video);
       }
       if (type === 'play' || type === 'loadedmetadata' || type === 'ended') {
+        wakeBusFromIdle();
         scheduleBusRefresh(60, type);
       }
       const set = mediaListenerSets.get(type);
@@ -1889,16 +2316,32 @@
     ensureMediaListenerAttached('play');
     ensureMediaListenerAttached('loadedmetadata');
 
+    window.addEventListener('popstate', () => {
+      invalidateAccountScope();
+      if (!document.hidden) {
+        getAccountScopeKey({ force: true });
+        wakeBusFromIdle();
+        scheduleBusRefresh(60, 'popstate');
+      }
+    });
+
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         stopBusHeartbeat();
+        busPausedForIdle = false;
+        busConsecutiveIdleTicks = 0;
         clearTimeout(busMutTimer);
         busMutTimer = 0;
         clearTimeout(busRefreshTimer);
         busRefreshTimer = 0;
+        clearTimeout(cleanScanTimer);
+        cleanScanTimer = 0;
         safeInvokeSet(visibilityListeners, true, lastSnapshot);
       } else {
         busLastTickTs = performance.now();
+        busPausedForIdle = false;
+        busConsecutiveIdleTicks = 0;
+        getAccountScopeKey({ force: true });
         const snap = refreshSnapshot('visibility');
         if (busDirtyWhileHidden) {
           busDirtyWhileHidden = false;
@@ -1923,15 +2366,70 @@
     }
   }
 
-  function isTypingElement(el = document.activeElement) {
-    if (!el || el === document.body || el === document.documentElement) return false;
+  function resolveDeepActiveElement(node) {
+    let cur = node;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && cur.shadowRoot && cur.shadowRoot.activeElement && guard < 12) {
+      const inner = cur.shadowRoot.activeElement;
+      if (!inner || inner === cur) break;
+      cur = inner;
+      guard++;
+    }
+    return cur;
+  }
+
+  function isSingleTypingElement(rawEl) {
+    const el = resolveDeepActiveElement(rawEl);
+    if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'BODY' || tag === 'HTML') return false;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
     if (el.isContentEditable) return true;
-    if (el.getAttribute && el.getAttribute('role') === 'textbox') return true;
-    if (el.closest && el.closest('.messageEditorinputArea, .dy-im-float-input, [contenteditable="true"]')) {
+    if (typeof el.getAttribute === 'function') {
+      const ce = el.getAttribute('contenteditable');
+      if (ce !== null) {
+        const ceLow = ce.toLowerCase();
+        if (ceLow === 'false') return false;
+        if (ceLow === '' || ceLow === 'true' || ceLow === 'plaintext-only') return true;
+      }
+      if (el.getAttribute('role') === 'textbox') return true;
+    }
+    if (
+      typeof el.closest === 'function' &&
+      el.closest(
+        '.messageEditorinputArea, .dy-im-float-input, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
+      )
+    ) {
       return true;
     }
+    return false;
+  }
+
+  function getPipActiveElement() {
+    try {
+      const pipWin = window.documentPictureInPicture?.window;
+      if (!pipWin || pipWin.closed) return null;
+      const pipDoc = pipWin.document;
+      if (!pipDoc || !pipDoc.activeElement) return null;
+      const pipHasFocus = typeof pipDoc.hasFocus === 'function' ? pipDoc.hasFocus() : true;
+      const mainHasFocus = typeof document.hasFocus === 'function' ? document.hasFocus() : false;
+      // Avoid stale PiP activeElement disabling main-window hotkeys when main window explicitly has focus
+      if (!pipHasFocus && mainHasFocus) return null;
+      return pipDoc.activeElement;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isTypingElement(el) {
+    if (el !== undefined && el !== null) {
+      if (isSingleTypingElement(el)) return true;
+      if (el !== document.activeElement && el !== document.body && el !== document.documentElement) {
+        return false;
+      }
+    }
+    if (isSingleTypingElement(document.activeElement)) return true;
+    if (isSingleTypingElement(getPipActiveElement())) return true;
     return false;
   }
 
@@ -2064,15 +2562,40 @@
     targetHost.style.top = `${clamped}px`;
   }
 
+  function reparentElementToMountRoot(el, root) {
+    if (!el || !root) return false;
+    if (el === root || (typeof el.contains === 'function' && el.contains(root))) return false;
+    if (el.parentElement === root) return false;
+    try {
+      root.appendChild(el);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function syncUiMountRoots() {
+    const root = getUiMountRoot();
+    if (!root) return;
+    reparentElementToMountRoot(dockTopEl, root);
+    reparentElementToMountRoot(dockBottomEl, root);
+    reparentElementToMountRoot(cornerHudEl, root);
+    reparentElementToMountRoot(toastHost, root);
+    reparentElementToMountRoot(drawerBackdrop, root);
+    reparentElementToMountRoot(drawerEl, root);
+  }
+
   function ensureToastHost() {
+    const mountRoot = getUiMountRoot();
     if (toastHost && toastHost.isConnected) {
+      reparentElementToMountRoot(toastHost, mountRoot);
       syncToastHostOffset(toastHost);
       return toastHost;
     }
     toastHost = document.createElement('div');
     toastHost.className = 'dy-cc-hud-toast-host';
     syncToastHostOffset(toastHost);
-    (document.body || document.documentElement).appendChild(toastHost);
+    mountRoot.appendChild(toastHost);
     return toastHost;
   }
 
@@ -2209,7 +2732,11 @@
   let cornerHudPersistentState = null; // { id, text, opts }
 
   function ensureCornerHud() {
-    if (cornerHudEl && cornerHudEl.isConnected) return cornerHudEl;
+    const mountRoot = getUiMountRoot();
+    if (cornerHudEl && cornerHudEl.isConnected) {
+      reparentElementToMountRoot(cornerHudEl, mountRoot);
+      return cornerHudEl;
+    }
     cornerHudEl = document.createElement('div');
     cornerHudEl.className = 'dy-cc-corner-hud';
     const dot = document.createElement('span');
@@ -2217,7 +2744,7 @@
     const label = document.createElement('span');
     label.className = 'dy-cc-corner-hud-text';
     cornerHudEl.append(dot, label);
-    (document.body || document.documentElement).appendChild(cornerHudEl);
+    mountRoot.appendChild(cornerHudEl);
     return cornerHudEl;
   }
 
@@ -2335,6 +2862,7 @@
     hidden: null,
     collapsed: null,
     clearScreen: null,
+    compactDock: null,
     bottom: -1,
     right: -1,
     maxWidth: -1,
@@ -2438,9 +2966,16 @@
     el.setAttribute('aria-label', isTop ? '抖音聊天伴侣好友互动栏' : '抖音聊天伴侣刷片快捷栏');
 
     // Isolate dock interactions from Douyin player click/dblclick/key handlers
-    for (const ev of ['click', 'dblclick', 'pointerdown', 'mousedown', 'wheel']) {
+    for (const ev of ['click', 'dblclick', 'pointerdown', 'mousedown']) {
       el.addEventListener(ev, (e) => e.stopPropagation());
     }
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+      },
+      { passive: true }
+    );
 
     if (isTop) {
       dockTopMeasuredW = 0;
@@ -2455,12 +2990,13 @@
       lastBottomDockLayout.hidden = true;
       lastBottomDockLayout.collapsed = null;
       lastBottomDockLayout.clearScreen = null;
+      lastBottomDockLayout.compactDock = null;
       lastBottomDockLayout.bottom = -1;
       lastBottomDockLayout.right = -1;
       lastBottomDockLayout.maxWidth = -1;
     }
 
-    (document.body || document.documentElement).appendChild(el);
+    getUiMountRoot().appendChild(el);
     ensureDockResizeObserver();
     if (dockResizeObserver) dockResizeObserver.observe(el);
     return el;
@@ -2571,6 +3107,7 @@
     btn.classList.toggle('is-on', !!item.active);
     btn.classList.toggle('is-collapsed-pill', !!item.collapsedPill);
     btn.classList.toggle('is-icon-only', !item.label && !item.collapsedPill);
+    btn.classList.toggle('has-icon', !!item.icon);
     const accent = sanitizeAccent(item.accent);
     if (accent) btn.dataset.accent = accent;
     else btn.removeAttribute('data-accent');
@@ -2852,16 +3389,28 @@
     let topTop = 0;
     let topBottomForToast = 0;
     if (showTop) {
-      topMaxW = Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)));
-      const dockW = dockTopMeasuredW || (dockTopEl.classList.contains('is-hidden') ? 160 : dockTopEl.offsetWidth) || 160;
+      // Inside modal, reserve >= 64px on top-left so #dy-cc-dock-top NEVER covers the modal's × close button
+      const minTopLeft = isModal ? Math.max(Math.round(stageRect.left + 64), 64) : 12;
+      if (isModal) {
+        const rightBound = Math.min(vw - 12, Math.round(stageRect.right - 12));
+        const availW = rightBound - minTopLeft;
+        topMaxW = Math.max(160, Math.min(vw - minTopLeft - 12, availW > 0 ? availW : vw - minTopLeft - 12));
+      } else {
+        topMaxW = Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)));
+      }
+      const rawDockW = dockTopMeasuredW || (dockTopEl.classList.contains('is-hidden') ? 160 : dockTopEl.offsetWidth) || 160;
+      const effDockW = Math.min(rawDockW, topMaxW);
       const cx = stageRect.left + stageRect.width * 0.5;
-      topLeft = Math.round(Math.max(12, Math.min(vw - dockW - 12, cx - dockW * 0.5)));
+      const stageRightLimit = isModal ? Math.min(vw - 12, Math.round(stageRect.right - 12)) : vw - 12;
+      const maxTopLeft = Math.max(minTopLeft, Math.min(vw - effDockW - 12, stageRightLimit - effDockW));
+      topLeft = Math.round(Math.max(minTopLeft, Math.min(maxTopLeft, cx - effDockW * 0.5)));
       topTop = Math.round(Math.max(isModal ? 14 : 66, Math.min(vh - 54, stageRect.top + 12)));
       topBottomForToast = topTop + (dockTopMeasuredH || 34);
     }
 
     // Pre-compute Bottom-Right Pills geometry (all DOM reads done before any style writes)
     const showBottom = !!(dockBottomEl && dockBottomEl.isConnected && !dockBottomUserHidden && currentPrefs.showBottomPills && dockBottomVisibleCount > 0);
+    const isCompactBottom = stageRect.width < 560;
     let cssBottom = 0;
     let cssRight = 0;
     let bottomMaxW = 0;
@@ -2951,6 +3500,10 @@
         if (lastBottomDockLayout.clearScreen !== clearScreenActive) {
           lastBottomDockLayout.clearScreen = clearScreenActive;
           dockBottomEl.classList.toggle('is-clear-screen', clearScreenActive);
+        }
+        if (lastBottomDockLayout.compactDock !== isCompactBottom) {
+          lastBottomDockLayout.compactDock = isCompactBottom;
+          dockBottomEl.classList.toggle('is-compact-dock', isCompactBottom);
         }
         if (lastBottomDockLayout.hidden !== false) {
           lastBottomDockLayout.hidden = false;
@@ -3090,13 +3643,29 @@
       bus.invalidate('resize');
       scheduleDockReposition();
     }, { passive: true });
-    document.addEventListener('fullscreenchange', () => {
+    const onFullscreenChange = () => {
+      syncUiMountRoots();
+      lastTopDockLayout.left = null;
+      lastTopDockLayout.top = null;
+      lastTopDockLayout.maxWidth = -1;
+      lastBottomDockLayout.bottom = -1;
+      lastBottomDockLayout.right = -1;
+      lastBottomDockLayout.maxWidth = -1;
+      lastToastTopPx = -1;
       bus.invalidate('fullscreenchange');
+      repositionDock();
       scheduleDockReposition();
-    }, { passive: true });
+      if (cornerHudEl && cornerHudEl.classList.contains('is-visible') && cornerHudPersistentState) {
+        const p = cornerHudPersistentState;
+        renderCornerHudNow(p.text, p.opts, true);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange, { passive: true });
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange, { passive: true });
     document.addEventListener('click', (e) => {
       if (
-        e.target instanceof Element &&
+        e.target &&
+        e.target.nodeType === 1 &&
         e.target.closest('.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting')
       ) {
         setTimeout(() => {
@@ -3106,6 +3675,7 @@
       }
     }, true);
     window.addEventListener('keyup', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.key === 'j' || e.key === 'J') && !isTypingElement()) {
         setTimeout(() => {
           bus.invalidate('clear-screen-key');
@@ -3410,7 +3980,7 @@
         buildSectionCard('好友视频队列连播', [
           buildToggleRow({
             label: '上一条 / 下一条队列切换',
-            desc: '在聊天里点开好友视频时连续翻看（快捷键 Alt+↑ / Alt+↓）',
+            desc: `在聊天里点开好友视频时连续翻看（快捷键 ${ALT_SHORT}↑ / ${ALT_SHORT}↓）`,
             checked: p.friendQueueEnabled,
             onChange: (v) => setPref('friendQueueEnabled', v),
           }),
@@ -3438,19 +4008,19 @@
         buildSectionCard('快捷互动与截帧', [
           buildToggleRow({
             label: '一键引用回复当前视频',
-            desc: '看好友发的视频时，一键（或 Alt+R）在悬浮窗引用该视频开聊',
+            desc: `看好友发的视频时，一键（或 ${ALT_SHORT}R）在悬浮窗引用该视频开聊`,
             checked: p.quickReplyCurrent,
             onChange: (v) => setPref('quickReplyCurrent', v),
           }),
           buildToggleRow({
             label: '一键纯净截帧',
-            desc: '截取视频原画面复制剪贴板（快捷键 Alt+S），支持下载原图',
+            desc: `截取视频原画面复制剪贴板（快捷键 ${ALT_SHORT}S，可直接 ${PASTE_KEY_LABEL} 粘贴），支持下载原图`,
             checked: p.frameCaptureEnabled,
             onChange: (v) => setPref('frameCaptureEnabled', v),
           }),
           buildToggleRow({
             label: '一键快转给常用好友',
-            desc: '把正在看的视频或评论快速转发给置顶或常聊好友',
+            desc: `把正在看的视频或评论快速转发给置顶或常聊好友（快捷键 ${ALT_SHORT}F）`,
             checked: p.quickForwardEnabled,
             onChange: (v) => setPref('quickForwardEnabled', v),
           }),
@@ -3595,7 +4165,7 @@
           }),
           buildToggleRow({
             label: '滚轮调节音量',
-            desc: '在视频左侧区域或按住 Alt 滚轮微调音量（不干扰上下刷视频）',
+            desc: `在视频左侧区域或按住 ${ALT_KEY_LABEL} 滚轮微调音量（不干扰上下刷视频）`,
             checked: p.wheelVolumeEnabled,
             onChange: (v) => setPref('wheelVolumeEnabled', v),
           }),
@@ -3652,7 +4222,12 @@
   }
 
   function buildSettingsDrawer() {
-    if (drawerEl && drawerEl.isConnected) return;
+    const mountRoot = getUiMountRoot();
+    if (drawerEl && drawerEl.isConnected) {
+      reparentElementToMountRoot(drawerBackdrop, mountRoot);
+      reparentElementToMountRoot(drawerEl, mountRoot);
+      return;
+    }
 
     drawerBackdrop = document.createElement('div');
     drawerBackdrop.className = 'dy-cc-settings-backdrop';
@@ -3665,9 +4240,10 @@
     drawerEl.setAttribute('aria-label', '抖音聊天伴侣设置中心');
 
     // Isolate keyboard & wheel events so Douyin shortcuts/feed never react
-    for (const ev of ['keydown', 'keyup', 'keypress', 'wheel', 'touchmove']) {
+    for (const ev of ['keydown', 'keyup', 'keypress']) {
       drawerEl.addEventListener(ev, (e) => {
         if (ev === 'keydown' && e.key === 'Escape') {
+          if (e.isComposing || e.keyCode === 229) return;
           e.preventDefault();
           e.stopPropagation();
           closeSettings();
@@ -3675,6 +4251,15 @@
         }
         e.stopPropagation();
       });
+    }
+    for (const ev of ['wheel', 'touchmove']) {
+      drawerEl.addEventListener(
+        ev,
+        (e) => {
+          if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+        },
+        { passive: true }
+      );
     }
 
     // Header
@@ -3692,7 +4277,7 @@
     title.textContent = '抖音聊天伴侣';
     const ver = document.createElement('span');
     ver.className = 'dy-cc-ver-pill';
-    ver.textContent = 'v2.2';
+    ver.textContent = 'v2.3';
     titleRow.append(dot, title, ver);
     const sub = document.createElement('div');
     sub.className = 'dy-cc-drawer-sub';
@@ -3754,10 +4339,11 @@
     footer.append(note, resetBtn);
 
     drawerEl.append(header, tabs, drawerContentEl, footer);
-    (document.body || document.documentElement).append(drawerBackdrop, drawerEl);
+    mountRoot.append(drawerBackdrop, drawerEl);
   }
 
   function onGlobalKeyDown(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (drawerOpen && e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -3827,16 +4413,24 @@
   }
 
   // =========================================================
-  // Export Shared v2.2 Namespace
+  // Export Shared v2.3 Namespace
   // =========================================================
 
   const v2 = {
-    version: '2.2.0',
+    version: '2.3.0',
+    IS_MAC,
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,
     AWEME_ID_RE,
     VIDEO_CLASS_ID_RE,
     CLARITY_ID_RE,
+
+    // Shared runtime & account scope helpers (v2.3)
+    getUiMountRoot,
+    notifyTypingActivity,
+    getLastTypingActivityTs,
+    getAccountScopeKey,
+    onAccountScopeChange,
 
     // Preferences
     getPrefs,

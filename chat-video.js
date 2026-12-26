@@ -10,10 +10,14 @@
   // Constants & Storage Keys
   // =========================================================
 
+  const IS_MAC = typeof v2.IS_MAC === 'boolean' ? v2.IS_MAC : /Mac/i.test(navigator.platform || '');
+  const ALT_KEY_LABEL = IS_MAC ? '⌥' : 'Alt+';
+
   const WATCHED_STORAGE_KEY = 'dy_companion_v2_watched_v1';
   const MAX_WATCHED_ENTRIES = 1500;
   const MEDIA_MSG_TYPES = new Set([8, 77, 105, 110]);
   const GENERIC_NAMES = new Set(['', '私信', '默认', 'default', '消息', '聊天', '对方']);
+  const FORWARD_STALE_TOAST = '内容已刷新或切换，已取消转发，请重新点「快转」';
 
   const CARD_BADGE_HOST_SELECTORS = [
     '.BulletBulletVideocontainer',
@@ -182,8 +186,16 @@
       return lastKnownConvSnapshot;
     }
     if (!list) {
-      if (lastKnownConvSnapshot && Date.now() - lastKnownConvSnapshot.ts < 8000) {
-        return lastKnownConvSnapshot;
+      if (lastKnownConvSnapshot) {
+        const now = Date.now();
+        if (isModalOpen()) {
+          lastKnownConvSnapshot.ts = now;
+          return lastKnownConvSnapshot;
+        }
+        if (now - lastKnownConvSnapshot.ts < 8000) {
+          return lastKnownConvSnapshot;
+        }
+        lastKnownConvSnapshot = null;
       }
       return {
         list: null,
@@ -325,9 +337,25 @@
     }
   }
 
-  function loadWatchedStore() {
+  function getAccountScopeSuffix() {
     try {
-      const raw = localStorage.getItem(WATCHED_STORAGE_KEY);
+      const raw = typeof v2.getAccountScopeKey === 'function' ? v2.getAccountScopeKey() : '';
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (!s || s === 'default' || s === 'anon' || s === 'guest') return '';
+      return s;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function getWatchedStorageKey() {
+    const scope = getAccountScopeSuffix();
+    return scope ? `${WATCHED_STORAGE_KEY}:${scope}` : WATCHED_STORAGE_KEY;
+  }
+
+  function loadWatchedStore(storageKey = getWatchedStorageKey()) {
+    try {
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return createEmptyWatchedStore();
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') return createEmptyWatchedStore();
@@ -362,13 +390,26 @@
     }
   }
 
-  let watchedStore = loadWatchedStore();
+  let activeWatchedStorageKey = getWatchedStorageKey();
+  let watchedStore = loadWatchedStore(activeWatchedStorageKey);
+
+  function syncWatchedAccountScope(opts = {}) {
+    const nextKey = getWatchedStorageKey();
+    if (nextKey === activeWatchedStorageKey) return false;
+    activeWatchedStorageKey = nextKey;
+    watchedStore = loadWatchedStore(nextKey);
+    if (!opts.silent) {
+      scheduleBadgeSync(40);
+      syncDockAndQueueUi();
+    }
+    return true;
+  }
 
   function saveWatchedStore() {
     pruneMapLru(watchedStore.byAweme, MAX_WATCHED_ENTRIES);
     pruneMapLru(watchedStore.byClient, MAX_WATCHED_ENTRIES);
     try {
-      localStorage.setItem(WATCHED_STORAGE_KEY, JSON.stringify(watchedStore));
+      localStorage.setItem(activeWatchedStorageKey, JSON.stringify(watchedStore));
     } catch (_) {}
   }
 
@@ -396,6 +437,7 @@
   }
 
   function isWatched(awemeIdOrOpts, maybeClientId) {
+    syncWatchedAccountScope({ silent: true });
     const { awemeId, clientId } = normalizeWatchedArgs(awemeIdOrOpts, maybeClientId);
     if (awemeId && Object.prototype.hasOwnProperty.call(watchedStore.byAweme, awemeId)) {
       return true;
@@ -407,6 +449,7 @@
   }
 
   function markWatched(awemeIdOrOpts, maybeOpts) {
+    syncWatchedAccountScope({ silent: true });
     const { awemeId, clientId, convId } = normalizeWatchedArgs(awemeIdOrOpts, maybeOpts);
     if (!awemeId && !clientId) return false;
     const now = Date.now();
@@ -435,6 +478,7 @@
   }
 
   function unmarkWatched(awemeIdOrOpts, maybeClientId) {
+    syncWatchedAccountScope({ silent: true });
     const { awemeId, clientId } = normalizeWatchedArgs(awemeIdOrOpts, maybeClientId);
     if (!awemeId && !clientId) return false;
     let removed = false;
@@ -496,6 +540,7 @@
   }
 
   function clearWatchedForCurrentConv(targetConvId) {
+    syncWatchedAccountScope({ silent: true });
     const conv = getActiveConversationMedia();
     const convId = targetConvId || conv.convId;
     const convAwemeIds = new Set();
@@ -535,6 +580,7 @@
   }
 
   function clearWatched(opts = {}) {
+    syncWatchedAccountScope({ silent: true });
     if (opts && opts.all === true) {
       const count = Object.keys(watchedStore.byAweme).length + Object.keys(watchedStore.byClient).length;
       watchedStore = createEmptyWatchedStore();
@@ -548,6 +594,7 @@
   }
 
   function getWatchedCount() {
+    syncWatchedAccountScope({ silent: true });
     const awemeCount = Object.keys(watchedStore.byAweme).length;
     let clientOnlyCount = 0;
     for (const entry of Object.values(watchedStore.byClient)) {
@@ -561,6 +608,7 @@
   // Badge DOM sync on virtualized .messageMessageListlist
   const checkedBadgeHosts = new WeakSet();
   let badgeSyncTimer = 0;
+  let pendingImBadgeRefresh = false;
   let observedImList = null;
   let imListObserver = null;
   let imListScrollHandler = null;
@@ -584,6 +632,8 @@
   function refreshBadges() {
     clearTimeout(badgeSyncTimer);
     badgeSyncTimer = 0;
+    pendingImBadgeRefresh = false;
+    syncWatchedAccountScope({ silent: true });
 
     const list = getPrimaryListSafe();
     if (!list) return;
@@ -650,9 +700,17 @@
   }
 
   function scheduleBadgeSync(delayMs = 80) {
+    if (document.hidden) {
+      pendingImBadgeRefresh = true;
+      return;
+    }
     if (badgeSyncTimer) return;
     badgeSyncTimer = setTimeout(() => {
       badgeSyncTimer = 0;
+      if (document.hidden) {
+        pendingImBadgeRefresh = true;
+        return;
+      }
       refreshBadges();
     }, delayMs);
   }
@@ -677,6 +735,7 @@
     observedImList = null;
     imListScrollHandler = null;
     imListClickHandler = null;
+    pendingImBadgeRefresh = false;
   }
 
   function ensureImListAttached(listArg) {
@@ -695,6 +754,10 @@
       return;
     }
     imListObserver = new MutationObserver((mutations) => {
+      if (document.hidden) {
+        pendingImBadgeRefresh = true;
+        return;
+      }
       let relevant = false;
       for (let i = 0; i < mutations.length; i++) {
         const m = mutations[i];
@@ -720,7 +783,13 @@
       attributeFilter: ['data-message-id'],
     });
 
-    imListScrollHandler = () => scheduleBadgeSync(110);
+    imListScrollHandler = () => {
+      if (document.hidden) {
+        pendingImBadgeRefresh = true;
+        return;
+      }
+      scheduleBadgeSync(110);
+    };
     list.addEventListener('scroll', imListScrollHandler, { passive: true });
     scheduleBadgeSync(40);
   }
@@ -728,8 +797,8 @@
   // Card click tracking feeds the queue / reply features regardless of the badge pref
   function attachImListClickHandler(list) {
     imListClickHandler = (e) => {
-      // Primary button only: right-click (context menu) / middle-click must not retarget the queue
-      if (e.button !== 0) return;
+      // Primary button only: right-click (context menu), middle-click, or macOS Ctrl+Click must not retarget the queue
+      if (e.button !== 0 || e.ctrlKey) return;
       const target = e.target;
       if (!(target instanceof Element)) return;
       if (v2.isInsideCompanionUi && v2.isInsideCompanionUi(target)) return;
@@ -778,6 +847,7 @@
     isModal: false,
     trueDuration: 0,
     accumulatedSec: 0,
+    albumDwellSec: 0,
     lastMediaTime: 0,
     lastWallTs: 0,
     marked: false,
@@ -803,7 +873,7 @@
     if (activeQueueClientId) {
       const byActive = conv.byClientId.get(activeQueueClientId);
       if (byActive) {
-        if (awemeId ? !byActive.awemeId || byActive.awemeId === awemeId : clientOnlyOk) {
+        if (byActive.awemeId ? (!!awemeId && byActive.awemeId === awemeId) : clientOnlyOk) {
           return byActive;
         }
       }
@@ -816,7 +886,7 @@
     ) {
       const byClicked = conv.byClientId.get(lastClickedCard.clientId);
       if (byClicked) {
-        if (awemeId ? !byClicked.awemeId || byClicked.awemeId === awemeId : clientOnlyOk) {
+        if (byClicked.awemeId ? (!!awemeId && byClicked.awemeId === awemeId) : clientOnlyOk) {
           return byClicked;
         }
       }
@@ -844,6 +914,7 @@
     activeTrack.isModal = !!next.isModal;
     activeTrack.trueDuration = next.trueDuration || 0;
     activeTrack.accumulatedSec = 0;
+    activeTrack.albumDwellSec = 0;
     activeTrack.lastMediaTime = next.video ? (next.video.currentTime || 0) : 0;
     activeTrack.lastWallTs = performance.now();
     activeTrack.marked = !!(next.awemeId || next.clientId) && isWatched(next.awemeId, next.clientId);
@@ -1001,7 +1072,9 @@
     ) {
       const dur = activeTrack.trueDuration;
       const recentManualScrub = performance.now() - lastUserSeekInputTs < 1100;
-      const nearEnd = dur >= 1.2 && curTime >= dur - 0.35 && activeTrack.accumulatedSec >= 0.6;
+      const rate = Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
+      const nearEndWindow = Math.max(0.35, Math.min(1.5, rate * 0.42));
+      const nearEnd = dur >= 1.2 && curTime >= dur - nearEndWindow && activeTrack.accumulatedSec >= 0.6;
       const wrappedBack =
         !recentManualScrub &&
         dur >= 1.2 &&
@@ -1038,17 +1111,46 @@
     }
   }
 
-  // Photo album (type 77) dwell timer (runs on the shared bus tick when modal is open without playing video)
+  // Photo album (type 77) dwell timer (runs on the shared bus tick when modal is open)
   function tickPhotoAlbumDwell(dtSec) {
-    if (document.hidden) return;
-    if (!activeTrack.isModal || activeTrack.marked) return;
-    if (activeTrack.msgType !== 77 && activeTrack.video && !activeTrack.video.paused) return;
+    if (document.hidden || dtSec <= 0) return;
+    if (!activeTrack.isModal) return;
     if (!activeTrack.awemeId && !activeTrack.clientId) return;
 
-    // For type 77 photo albums (whether silent or with hidden BGM video), count modal dwell time
-    if (activeTrack.msgType === 77 || !activeTrack.video) {
+    const isPhotoAlbum = activeTrack.msgType === 77 || !activeTrack.video;
+    if (!isPhotoAlbum) return;
+
+    const hasActivelyPlayingVideo = !!(
+      activeTrack.video &&
+      !activeTrack.video.paused &&
+      !activeTrack.video.ended &&
+      activeTrack.video.readyState >= 2
+    );
+
+    // 1. Watched tracking dwell (avoid double-counting when playing BGM video already ticks timeupdate)
+    if (!activeTrack.marked && !hasActivelyPlayingVideo) {
       activeTrack.accumulatedSec += dtSec;
       maybeMarkActiveWatched(false);
+    }
+
+    // 2. Friend-queue auto-next for type: 77 photo albums (dwell >= Math.max(5, watchedThresholdSec + 3) sec)
+    if (
+      activeTrack.msgType === 77 &&
+      activeTrack.key &&
+      autoAdvancedForKey !== activeTrack.key &&
+      !autoNextTimer &&
+      !isSwitchingQueue &&
+      canAutoAdvanceInModal()
+    ) {
+      const isPaused = !!(activeTrack.video && activeTrack.video.paused && !activeTrack.video.ended);
+      if (!isPaused) {
+        activeTrack.albumDwellSec += dtSec;
+        const prefThreshold = Math.max(0.5, Number(v2.getPref('watchedThresholdSec')) || 2.5);
+        const autoNextDwellSec = Math.max(5, prefThreshold + 3);
+        if (activeTrack.albumDwellSec >= autoNextDwellSec) {
+          scheduleFriendAutoNext(activeTrack.key);
+        }
+      }
     }
   }
 
@@ -1109,8 +1211,11 @@
     if (!v2.getPref('friendQueueEnabled') || !v2.getPref('friendQueueAutoNext')) return false;
     if (document.hidden) return false;
     if (v2.isTypingElement && v2.isTypingElement()) return false;
+    const sharedTypingTs =
+      typeof v2.getLastTypingActivityTs === 'function' ? Number(v2.getLastTypingActivityTs()) || 0 : 0;
+    if (sharedTypingTs > 0 && Date.now() - sharedTypingTs < 3500) return false;
     if (v2.isSettingsOpen && v2.isSettingsOpen()) return false;
-    if (isForwardPopoverOpen()) return false;
+    if (isForwardPopoverOpen() || isForwarding) return false;
     if (isCommentDrawerOpen(modalRoot)) return false;
     return true;
   }
@@ -1383,7 +1488,7 @@
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
     prevBtn.className = 'dy-cc-queue-btn';
-    prevBtn.title = '上一条好友视频 (Alt+↑)';
+    prevBtn.title = `上一条好友视频 (${ALT_KEY_LABEL}↑)`;
     prevBtn.setAttribute('aria-label', '上一条好友视频');
     prevBtn.append(createSafeIcon('prev', 12), document.createTextNode('上一条'));
     prevBtn.addEventListener('click', (e) => {
@@ -1431,7 +1536,7 @@
     const nextBtn = document.createElement('button');
     nextBtn.type = 'button';
     nextBtn.className = 'dy-cc-queue-btn';
-    nextBtn.title = '下一条好友视频 (Alt+↓)';
+    nextBtn.title = `下一条好友视频 (${ALT_KEY_LABEL}↓)`;
     nextBtn.setAttribute('aria-label', '下一条好友视频');
     nextBtn.append(document.createTextNode('下一条'), createSafeIcon('next', 12));
     nextBtn.addEventListener('click', (e) => {
@@ -1592,6 +1697,10 @@
     return { name, avatar };
   }
 
+  function isRealConvId(convId) {
+    return typeof convId === 'string' && convId.length > 0 && convId !== 'default' && !convId.startsWith('name:');
+  }
+
   function scanDouyinPinnedFriends() {
     const items = document.querySelectorAll('[data-e2e="conversation-item"]');
     if (!items.length) return discoveredDouyinPinned;
@@ -1610,8 +1719,8 @@
       const domInfo = (!fiberInfo.name || !fiberInfo.avatar) ? extractDomFallbackFriendInfo(el) : { name: '', avatar: '' };
       const name = fiberInfo.name || domInfo.name;
       if (!name || GENERIC_NAMES.has(name)) continue;
-      const convId = fiberInfo.convId || `name:${name}`;
-      const key = name;
+      const convId = isRealConvId(fiberInfo.convId) ? fiberInfo.convId : `name:${name}`;
+      const key = isRealConvId(convId) ? `id:${convId}` : `name:${name}`;
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -1637,32 +1746,63 @@
     const currentConv = API.getCurrentConversationMeta ? API.getCurrentConversationMeta() : null;
 
     const out = [];
+    const byConvId = new Map();
     const byName = new Map();
+
+    const mergeFlags = (existing, f, flags) => {
+      if (!existing.avatar && f.avatar) existing.avatar = f.avatar;
+      if (!isRealConvId(existing.convId) && isRealConvId(f.convId)) {
+        existing.convId = f.convId;
+        byConvId.set(f.convId, existing);
+      }
+      if (flags.isUserPinned) existing.isUserPinned = true;
+      if (flags.isDouyinPinned) existing.isDouyinPinned = true;
+      if (flags.isCurrent) existing.isCurrent = true;
+    };
 
     const pushFriend = (f, flags) => {
       if (!f || !f.name || GENERIC_NAMES.has(f.name)) return;
       const cleanName = normalizeText(f.name).slice(0, 40);
       if (!cleanName) return;
-      const existing = byName.get(cleanName);
-      if (existing) {
-        if (!existing.avatar && f.avatar) existing.avatar = f.avatar;
-        if (existing.convId.startsWith('name:') && f.convId && !f.convId.startsWith('name:')) {
-          existing.convId = f.convId;
+
+      const hasRealId = isRealConvId(f.convId);
+      if (hasRealId) {
+        const existingById = byConvId.get(f.convId);
+        if (existingById) {
+          mergeFlags(existingById, f, flags);
+          return;
         }
-        if (flags.isUserPinned) existing.isUserPinned = true;
-        if (flags.isDouyinPinned) existing.isDouyinPinned = true;
-        if (flags.isCurrent) existing.isCurrent = true;
-        return;
+        const sameNameList = byName.get(cleanName);
+        if (sameNameList) {
+          const fallbackEntry = sameNameList.find((e) => !isRealConvId(e.convId));
+          if (fallbackEntry) {
+            mergeFlags(fallbackEntry, f, flags);
+            return;
+          }
+        }
+      } else {
+        const sameNameList = byName.get(cleanName);
+        if (sameNameList && sameNameList.length > 0) {
+          mergeFlags(sameNameList[0], f, flags);
+          return;
+        }
       }
+
       const entry = {
-        convId: f.convId && f.convId !== 'default' ? f.convId : `name:${cleanName}`,
+        convId: hasRealId ? f.convId : `name:${cleanName}`,
         name: cleanName,
         avatar: f.avatar || '',
         isUserPinned: !!flags.isUserPinned,
         isDouyinPinned: !!flags.isDouyinPinned,
         isCurrent: !!flags.isCurrent,
       };
-      byName.set(cleanName, entry);
+      if (hasRealId) byConvId.set(entry.convId, entry);
+      let list = byName.get(cleanName);
+      if (!list) {
+        list = [];
+        byName.set(cleanName, list);
+      }
+      list.push(entry);
       out.push(entry);
     };
 
@@ -1680,6 +1820,128 @@
     if (userPinned.length > 1) return null;
     if (discoveredDouyinPinned.length === 1) return discoveredDouyinPinned[0];
     return null;
+  }
+
+  function extractCommentContainerText(container, actionBar, shareEl) {
+    if (!container) return '';
+    const safeBar = actionBar && actionBar !== container ? actionBar : null;
+    const parts = [];
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(textNode) {
+        const p = textNode.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        if (safeBar && (p === safeBar || safeBar.contains(p))) return NodeFilter.FILTER_REJECT;
+        if (shareEl && (p === shareEl || shareEl.contains(p))) return NodeFilter.FILTER_REJECT;
+        if (p.closest('button, svg, .dy-cc-comment-forward-btn, [data-inuser]')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let n = walker.nextNode();
+    while (n) {
+      const t = normalizeText(n.nodeValue);
+      if (t) parts.push(t);
+      n = walker.nextNode();
+    }
+    return normalizeText(parts.join(' ')).slice(0, 300);
+  }
+
+  function findCommentContainerForShareEl(shareEl) {
+    if (!shareEl || !shareEl.isConnected) return { container: null, actionBar: null };
+    const listRoot = observedCommentList || shareEl.closest('[data-e2e="comment-list"]') || document.body;
+
+    // 1. Locate enclosing action bar (height <= 92 containing '回复' and '分享')
+    let actionBar = null;
+    let cur = shareEl.parentElement;
+    for (let d = 1; d <= 6 && cur && cur !== listRoot && cur !== document.body; d++, cur = cur.parentElement) {
+      if (cur.matches('[data-e2e="comment-item"], [data-comment-id]')) break;
+      const br = cur.getBoundingClientRect();
+      if (br.height > 0 && br.height <= 92) {
+        const t = normalizeText(cur.textContent);
+        if (t.includes('回复') && t.includes('分享')) {
+          actionBar = cur;
+          break;
+        }
+      }
+    }
+
+    // 2. Prefer explicit [data-comment-id] / [data-e2e="comment-item"]
+    const explicit = shareEl.closest('[data-comment-id], [data-e2e="comment-item"]');
+    if (explicit && explicit !== listRoot) {
+      // When a parent comment-item wraps nested sub-replies, narrow to the sub-reply container if present
+      let tight = (actionBar || shareEl).parentElement;
+      while (tight && tight !== explicit && explicit.contains(tight)) {
+        const txt = extractCommentContainerText(tight, actionBar, shareEl);
+        if (txt.length >= 2) {
+          if (tight.hasAttribute('data-comment-id')) {
+            return { container: tight, actionBar };
+          }
+          if (explicit.querySelectorAll('.dy-cc-comment-forward-btn').length > 1) {
+            return { container: tight, actionBar };
+          }
+          break;
+        }
+        tight = tight.parentElement;
+      }
+      return { container: explicit, actionBar };
+    }
+
+    // 3. Fallback when attributes are absent: climb until non-action comment text is found
+    let node = (actionBar || shareEl).parentElement;
+    for (let d = 0; d < 6 && node && node !== listRoot && node !== document.body; d++, node = node.parentElement) {
+      const txt = extractCommentContainerText(node, actionBar, shareEl);
+      if (txt.length >= 2) {
+        return { container: node, actionBar };
+      }
+    }
+    return { container: (actionBar || shareEl).parentElement || shareEl, actionBar };
+  }
+
+  function computeCommentFingerprint(shareEl) {
+    if (!shareEl || !shareEl.isConnected) return '';
+    const { container, actionBar } = findCommentContainerForShareEl(shareEl);
+    if (!container) return '';
+    const cidEl =
+      (container.hasAttribute('data-comment-id') ? container : null) ||
+      shareEl.closest('[data-comment-id]') ||
+      container.closest('[data-comment-id]');
+    const commentId = cidEl ? (cidEl.getAttribute('data-comment-id') || '').trim() : '';
+    const text = extractCommentContainerText(container, actionBar, shareEl);
+    if (!commentId && !text) return '';
+    return `${commentId}||${text}`;
+  }
+
+  function isForwardTargetStillValid(ctx) {
+    if (!ctx) return true;
+    const activeCtx = getActivePlaybackContext({ force: true, reason: 'verify-forward-target' });
+    const curAwemeId = activeCtx.awemeId || '';
+    if (ctx.awemeId && curAwemeId !== ctx.awemeId) {
+      return false;
+    }
+    if (ctx.source === 'comment') {
+      if (!ctx.shareEl || !ctx.shareEl.isConnected) return false;
+      const sr = ctx.shareEl.getBoundingClientRect();
+      if (sr.width <= 0 || sr.height <= 0) return false;
+      if (ctx.commentFingerprint) {
+        const nowFp = computeCommentFingerprint(ctx.shareEl);
+        if (!nowFp || nowFp !== ctx.commentFingerprint) return false;
+      }
+      return true;
+    }
+    if (!ctx.awemeId && ctx.videoEl && activeCtx.video && activeCtx.video !== ctx.videoEl) {
+      return false;
+    }
+    return true;
+  }
+
+  function getForwardPopoverMountRoot() {
+    return (
+      (typeof v2.getUiMountRoot === 'function' ? v2.getUiMountRoot() : null) ||
+      document.fullscreenElement ||
+      document.body ||
+      document.documentElement
+    );
   }
 
   function isForwardPopoverOpen() {
@@ -1792,8 +2054,12 @@
         e.stopPropagation();
         const ctx = forwardPopContext;
         closeForwardPopover();
+        if (!isForwardTargetStillValid(ctx)) {
+          v2.showHudToast(FORWARD_STALE_TOAST, { tone: 'warn', duration: 2400 });
+          return;
+        }
         if (!openNativeShareTrigger(ctx) && ctx?.source === 'comment') {
-          v2.showHudToast('评论已刷新，请重新点「快转」', { tone: 'warn', duration: 2200 });
+          v2.showHudToast(FORWARD_STALE_TOAST, { tone: 'warn', duration: 2400 });
         }
       });
       empty.appendChild(openNative);
@@ -1857,6 +2123,7 @@
         };
         row.addEventListener('click', triggerForward);
         row.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             triggerForward(e);
@@ -1890,10 +2157,18 @@
 
     closeForwardPopover();
 
+    const source = opts.source || 'video';
+    const shareEl = opts.shareEl || null;
+    const playbackCtx = getActivePlaybackContext({ force: true, reason: 'open-forward-pop' });
+    const commentFingerprint = source === 'comment' ? computeCommentFingerprint(shareEl) : '';
+
     forwardPopContext = {
-      source: opts.source || 'video',
-      shareEl: opts.shareEl || null,
+      source,
+      shareEl,
       anchorEl: resolvedAnchor,
+      awemeId: playbackCtx.awemeId || '',
+      videoEl: playbackCtx.video || null,
+      commentFingerprint,
     };
 
     const pop = document.createElement('div');
@@ -1902,9 +2177,15 @@
     pop.setAttribute('aria-label', '选择快转好友');
     for (const ev of ['click', 'pointerdown', 'mousedown', 'wheel', 'keydown', 'keyup']) {
       pop.addEventListener(ev, (e) => {
-        if (ev === 'keydown' && e.key === 'Escape') {
-          e.preventDefault();
-          closeForwardPopover();
+        if (ev === 'keydown') {
+          if (e.isComposing || e.keyCode === 229) {
+            e.stopPropagation();
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            closeForwardPopover();
+          }
         }
         e.stopPropagation();
       });
@@ -1912,7 +2193,7 @@
 
     forwardPopEl = pop;
     renderForwardPopoverContent();
-    (document.body || document.documentElement).appendChild(pop);
+    getForwardPopoverMountRoot().appendChild(pop);
     positionPopoverNear(pop, forwardPopContext.anchorEl);
     return true;
   }
@@ -2065,6 +2346,9 @@
   }
 
   function openNativeShareTrigger(ctx) {
+    if (ctx && !isForwardTargetStillValid(ctx)) {
+      return null;
+    }
     if (ctx && ctx.source === 'comment') {
       // Never fall back to the VIDEO share button for a comment forward (would send the wrong content)
       if (!ctx.shareEl || !ctx.shareEl.isConnected) return null;
@@ -2265,10 +2549,28 @@
     isForwarding = true;
     try {
       const isComment = opts?.source === 'comment';
+      const snapCtx = getActivePlaybackContext({ force: true, reason: 'forward-start' });
+      const verifyCtx = {
+        source: isComment ? 'comment' : 'video',
+        shareEl: opts?.shareEl || null,
+        awemeId: typeof opts?.awemeId === 'string' ? opts.awemeId : (snapCtx.awemeId || ''),
+        videoEl: opts?.videoEl !== undefined ? opts.videoEl : (snapCtx.video || null),
+        commentFingerprint: isComment
+          ? (typeof opts?.commentFingerprint === 'string' && opts.commentFingerprint
+              ? opts.commentFingerprint
+              : computeCommentFingerprint(opts?.shareEl))
+          : '',
+      };
+
+      if (!isForwardTargetStillValid(verifyCtx)) {
+        v2.showHudToast(FORWARD_STALE_TOAST, { tone: 'warn', duration: 2600 });
+        return false;
+      }
+
       const stalePopovers = collectVisibleSharePopovers();
-      const triggerEl = openNativeShareTrigger(opts);
+      const triggerEl = openNativeShareTrigger(verifyCtx);
       if (!triggerEl && isComment) {
-        v2.showHudToast('评论已刷新，请重新点「快转」', { tone: 'warn', duration: 2400 });
+        v2.showHudToast(FORWARD_STALE_TOAST, { tone: 'warn', duration: 2600 });
         return false;
       }
       if (!triggerEl) {
@@ -2311,8 +2613,14 @@
         }
       }
 
-      // SAFETY: Click ONLY when uniquely matched to exact target friend name!
+      // SAFETY: Re-verify comment fingerprint / active awemeId right before clicking send!
       if (matches.length === 1 && matches[0].sendBtn && matches[0].sendBtn.isConnected) {
+        if (!isForwardTargetStillValid(verifyCtx)) {
+          releaseNativeShareFocus(popover);
+          dismissNativeShareHover(triggerEl);
+          v2.showHudToast(FORWARD_STALE_TOAST, { tone: 'warn', duration: 2600 });
+          return false;
+        }
         matches[0].sendBtn.click();
         releaseNativeShareFocus(popover);
         dismissNativeShareHover(triggerEl);
@@ -2349,6 +2657,7 @@
 
   // Feature 5b: Subtle "快转" chip next to every comment & nested reply native "分享" action
   let commentScanTimer = 0;
+  let pendingCommentChipRefresh = false;
   let observedCommentList = null;
   let commentListObserver = null;
   let commentScrollHost = null;
@@ -2381,7 +2690,7 @@
     return true;
   }
 
-  function hasAlignedReplyInBar(bar, shareRect) {
+  function hasAlignedReplyInBar(bar) {
     const walker = document.createTreeWalker(bar, NodeFilter.SHOW_ELEMENT);
     let cur = walker.nextNode();
     while (cur) {
@@ -2397,7 +2706,7 @@
           }
           if (!hasSameChild) {
             const rr = cur.getBoundingClientRect();
-            if (rr.width > 0 && rr.height > 0 && shareRect.bottom > rr.top + 1 && shareRect.top < rr.bottom - 1) {
+            if (rr.width > 0 && rr.height > 0) {
               return true;
             }
           }
@@ -2408,16 +2717,16 @@
     return false;
   }
 
-  function findCommentActionBarForShareLeaf(node, listRoot, shareRect) {
+  function findCommentActionBarForShareLeaf(node, listRoot) {
     let cur = node.parentElement;
-    for (let d = 1; d <= 4 && cur && cur !== listRoot && cur !== document.body; d++, cur = cur.parentElement) {
+    for (let d = 1; d <= 6 && cur && cur !== listRoot && cur !== document.body; d++, cur = cur.parentElement) {
       if (cur.matches('[data-e2e="comment-item"]')) break;
       const br = cur.getBoundingClientRect();
-      if (br.width <= 0 || br.height <= 0 || br.height > 72) continue;
+      if (br.width <= 0 || br.height <= 0 || br.height > 92) continue;
       const barText = normalizeText(cur.textContent);
       if (!barText.includes('回复')) continue;
       if (!cur.querySelector('svg')) continue;
-      if (hasAlignedReplyInBar(cur, shareRect)) {
+      if (hasAlignedReplyInBar(cur)) {
         return cur;
       }
     }
@@ -2450,7 +2759,7 @@
           } catch (_) {}
 
           if (visible) {
-            const bar = findCommentActionBarForShareLeaf(node, listRoot, nr);
+            const bar = findCommentActionBarForShareLeaf(node, listRoot);
             if (bar) {
               // Climb from text leaf to its direct clickable "分享" wrapper inside the action bar
               let shareBtn = node;
@@ -2482,6 +2791,7 @@
   }
 
   function injectCommentForwardChips(listRoot) {
+    pendingCommentChipRefresh = false;
     if (!v2.getPref('quickForwardEnabled')) {
       removeAllCommentForwardChips();
       return;
@@ -2489,9 +2799,31 @@
     const root = listRoot || observedCommentList;
     if (!root || !root.isConnected) return;
     const r = root.getBoundingClientRect();
-    if (r.width <= 120 || r.height <= 120) return;
+    if (r.width <= 120 || r.height <= 120) {
+      if (isForwardPopoverOpen() && forwardPopContext?.source === 'comment') {
+        closeForwardPopover();
+      }
+      return;
+    }
 
     const shareBtns = findAllCommentNativeShareBtns(root);
+    const activeShareSet = new Set(shareBtns);
+
+    // Clean up any orphan chips whose adjacent native "分享" button is missing or hidden
+    const existingChips = root.querySelectorAll('.dy-cc-comment-forward-btn');
+    for (let i = 0; i < existingChips.length; i++) {
+      const chip = existingChips[i];
+      const linkedShare = chip.__dyShareEl;
+      if (
+        !linkedShare ||
+        !linkedShare.isConnected ||
+        !activeShareSet.has(linkedShare) ||
+        chip.parentElement !== linkedShare.parentElement
+      ) {
+        chip.remove();
+      }
+    }
+
     for (let i = 0; i < shareBtns.length; i++) {
       const shareBtn = shareBtns[i];
       const parent = shareBtn.parentElement;
@@ -2524,14 +2856,25 @@
   }
 
   function scheduleCommentChipScan() {
+    if (document.hidden) {
+      pendingCommentChipRefresh = true;
+      return;
+    }
     if (commentScanTimer) return;
     commentScanTimer = setTimeout(() => {
       commentScanTimer = 0;
+      if (document.hidden) {
+        pendingCommentChipRefresh = true;
+        return;
+      }
       injectCommentForwardChips();
     }, 120);
   }
 
   function onCommentListScroll() {
+    if (isForwardPopoverOpen() && forwardPopContext?.source === 'comment') {
+      closeForwardPopover();
+    }
     scheduleCommentChipScan();
   }
 
@@ -2549,6 +2892,9 @@
   }
 
   function detachCommentObserver() {
+    if (isForwardPopoverOpen() && forwardPopContext?.source === 'comment') {
+      closeForwardPopover();
+    }
     if (commentListObserver) {
       commentListObserver.disconnect();
       commentListObserver = null;
@@ -2561,6 +2907,7 @@
       clearTimeout(commentScanTimer);
       commentScanTimer = 0;
     }
+    pendingCommentChipRefresh = false;
     observedCommentList = null;
   }
 
@@ -2587,16 +2934,39 @@
       commentScrollHost.addEventListener('scroll', onCommentListScroll, { passive: true, capture: true });
     }
     commentListObserver = new MutationObserver((mutations) => {
-      let relevant = false;
+      if (document.hidden) {
+        pendingCommentChipRefresh = true;
+        return;
+      }
+      let hasChildChange = false;
+      let hasDataOrAttrChange = false;
       for (let i = 0; i < mutations.length; i++) {
-        if (!isOwnNodesOnlyMutation(mutations[i], 'dy-cc-comment-forward-btn')) {
-          relevant = true;
-          break;
+        const m = mutations[i];
+        if (m.type === 'childList') {
+          if (!isOwnNodesOnlyMutation(m, 'dy-cc-comment-forward-btn')) {
+            hasChildChange = true;
+          }
+        } else {
+          hasDataOrAttrChange = true;
         }
       }
-      if (relevant) scheduleCommentChipScan();
+      if (
+        (hasChildChange || hasDataOrAttrChange) &&
+        isForwardPopoverOpen() &&
+        forwardPopContext?.source === 'comment' &&
+        !isForwardTargetStillValid(forwardPopContext)
+      ) {
+        closeForwardPopover();
+      }
+      if (hasChildChange) scheduleCommentChipScan();
     });
-    commentListObserver.observe(visibleList, { childList: true, subtree: true });
+    commentListObserver.observe(visibleList, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['data-comment-id'],
+    });
     scheduleCommentChipScan();
   }
 
@@ -2630,7 +3000,7 @@
       id: 'chat-reply-current',
       icon: 'reply',
       label: '回复此视频',
-      title: '在悬浮窗引用回复当前好友视频 (Alt+R)',
+      title: `在悬浮窗引用回复当前好友视频 (${ALT_KEY_LABEL}R)`,
       order: 20,
       group: 'chat-actions',
       zone: 'top',
@@ -2642,7 +3012,7 @@
       id: 'chat-quick-forward',
       icon: 'forward',
       label: '快转',
-      title: '快转当前视频给置顶/常聊好友 (Alt+F)',
+      title: `快转当前视频给置顶/常聊好友 (${ALT_KEY_LABEL}F)`,
       order: 30,
       group: 'chat-actions',
       zone: 'top',
@@ -2751,8 +3121,8 @@
     const singlePinned = !forwardHidden ? getSingleQuickPinnedFriend() : null;
     const forwardLabel = singlePinned ? `快转给 ${truncateText(singlePinned.name, 6)}` : '快转';
     const forwardTitle = singlePinned
-      ? `左键快转给 ${singlePinned.name} · 右键或 Alt+F 选择其他好友`
-      : '快转当前视频给置顶/常聊好友 (Alt+F)';
+      ? `左键快转给 ${singlePinned.name} · 右键或 ${ALT_KEY_LABEL}F 选择其他好友`
+      : `快转当前视频给置顶/常聊好友 (${ALT_KEY_LABEL}F)`;
 
     if (
       dockUiCache.forwardHidden !== forwardHidden ||
@@ -2774,7 +3144,16 @@
   // Keyboard Shortcuts & Global Listeners
   // =========================================================
 
+  function matchesAltLetter(e, letter, code) {
+    const k = typeof e.key === 'string' ? e.key : '';
+    if (k.length === 1 && k.charCodeAt(0) < 128) {
+      return k.toLowerCase() === letter;
+    }
+    return e.code === code;
+  }
+
   function onGlobalKeyDown(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && isForwardPopoverOpen()) {
       e.preventDefault();
       e.stopPropagation();
@@ -2789,15 +3168,13 @@
     }
 
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    if (e.isComposing || e.keyCode === 229) return;
     if (v2.isTypingElement && v2.isTypingElement()) return;
     if (v2.isSettingsOpen && v2.isSettingsOpen()) return;
 
-    // Physical keys: macOS Option+R / Option+F produce '®' / 'ƒ' in e.key
-    const code = e.code || '';
+    // Prefer lowercase ASCII e.key (Colemak/AZERTY safe), falling back to e.code on macOS Option non-ASCII glyphs ('®'/'ƒ')
     const key = e.key;
-    const isR = code === 'KeyR' || key === 'r' || key === 'R';
-    const isF = code === 'KeyF' || key === 'f' || key === 'F';
+    const isR = matchesAltLetter(e, 'r', 'KeyR');
+    const isF = matchesAltLetter(e, 'f', 'KeyF');
     if (key === 'ArrowUp' || key === 'ArrowDown') {
       if (!v2.getPref('friendQueueEnabled')) return;
       const q = getQueue();
@@ -2832,7 +3209,12 @@
 
   function onGlobalPointerDown(e) {
     const target = e.target;
-    if (target instanceof Element && target.closest('[class*="progress"], .xgplayer-progress, .douyin-player-progress')) {
+    if (
+      e.button === 0 &&
+      !e.ctrlKey &&
+      target instanceof Element &&
+      target.closest('[class*="progress"], .xgplayer-progress, .douyin-player-progress')
+    ) {
       lastUserSeekInputTs = performance.now();
     }
     if (forwardPopEl && forwardPopEl.isConnected) {
@@ -2908,6 +3290,7 @@
     const dtSec = Math.max(0, Math.min(1.5, Number(meta && meta.dtSec) || 0));
 
     ensureImListAttached(snap.imList);
+    syncWatchedAccountScope({ silent: true });
     if (observedCommentList && !observedCommentList.isConnected) {
       ensureCommentListObserver(snap);
     }
@@ -2919,6 +3302,10 @@
     }
 
     const ctx = getActivePlaybackContext(snap);
+    if (lastSeenModalOpen && !ctx.isModal && lastKnownConvSnapshot) {
+      // Start the 8s snapshot grace period from the moment the modal actually closes
+      lastKnownConvSnapshot.ts = Date.now();
+    }
     const conv = getActiveConversationMedia();
     const awemeKey = ctx.awemeId || '';
 
@@ -2930,6 +3317,10 @@
       lastSeenConvId = conv.convId || '';
       lastSeenModalOpen = ctx.isModal;
       scheduleBadgeSync(60);
+    }
+
+    if (isForwardPopoverOpen() && forwardPopContext?.source === 'comment' && !isForwardTargetStillValid(forwardPopContext)) {
+      closeForwardPopover();
     }
 
     reconcilePlaybackTracking(snap);
@@ -2950,10 +3341,52 @@
     document.addEventListener('pointerdown', onGlobalPointerDown, true);
 
     window.addEventListener('storage', (e) => {
-      if (e.key === WATCHED_STORAGE_KEY) {
-        watchedStore = loadWatchedStore();
+      const curKey = getWatchedStorageKey();
+      if (e.key === curKey || e.key === activeWatchedStorageKey) {
+        activeWatchedStorageKey = curKey;
+        watchedStore = loadWatchedStore(curKey);
         scheduleBadgeSync(40);
         syncDockAndQueueUi();
+      }
+    });
+
+    const onVisibilityResume = (hidden) => {
+      if (hidden) {
+        clearTimeout(badgeSyncTimer);
+        badgeSyncTimer = 0;
+        clearTimeout(commentScanTimer);
+        commentScanTimer = 0;
+        return;
+      }
+      if (pendingImBadgeRefresh) {
+        pendingImBadgeRefresh = false;
+        scheduleBadgeSync(60);
+      }
+      if (pendingCommentChipRefresh) {
+        pendingCommentChipRefresh = false;
+        if (
+          isForwardPopoverOpen() &&
+          forwardPopContext?.source === 'comment' &&
+          !isForwardTargetStillValid(forwardPopContext)
+        ) {
+          closeForwardPopover();
+        }
+        scheduleCommentChipScan();
+      }
+    };
+    if (typeof v2.bus.onVisibilityChange === 'function') {
+      v2.bus.onVisibilityChange(onVisibilityResume);
+    } else {
+      document.addEventListener('visibilitychange', () => onVisibilityResume(document.hidden));
+    }
+
+    document.addEventListener('fullscreenchange', () => {
+      if (forwardPopEl && forwardPopEl.isConnected) {
+        const nextRoot = getForwardPopoverMountRoot();
+        if (nextRoot && forwardPopEl.parentElement !== nextRoot) {
+          nextRoot.appendChild(forwardPopEl);
+        }
+        positionPopoverNear(forwardPopEl, forwardPopContext?.anchorEl);
       }
     });
 
@@ -3000,6 +3433,10 @@
       syncDockAndQueueUi();
     });
 
+    if (typeof v2.onAccountScopeChange === 'function') {
+      v2.onAccountScopeChange(() => syncWatchedAccountScope());
+    }
+
     const snap = v2.bus.getSnapshot({ force: true, reason: 'chat-video-init' });
     ensureImListAttached(snap.imList);
     syncCommentDrawerSubscription();
@@ -3021,7 +3458,9 @@
   // =========================================================
 
   const watchedApi = {
-    STORAGE_KEY: WATCHED_STORAGE_KEY,
+    get STORAGE_KEY() {
+      return getWatchedStorageKey();
+    },
     MAX_ENTRIES: MAX_WATCHED_ENTRIES,
     isWatched,
     markWatched,
@@ -3031,10 +3470,13 @@
     clearCurrentConv: clearWatchedForCurrentConv,
     clearWatchedForCurrentConv,
     getCount: getWatchedCount,
-    getStoreSnapshot: () => ({
-      byAweme: { ...watchedStore.byAweme },
-      byClient: { ...watchedStore.byClient },
-    }),
+    getStoreSnapshot: () => {
+      syncWatchedAccountScope({ silent: true });
+      return {
+        byAweme: { ...watchedStore.byAweme },
+        byClient: { ...watchedStore.byClient },
+      };
+    },
     refreshBadges,
   };
 
@@ -3079,6 +3521,7 @@
         };
       })(),
       forwardPopoverOpen: isForwardPopoverOpen(),
+      isForwarding: !!isForwarding,
     }),
   };
 

@@ -3,8 +3,9 @@
 
   // On-demand CSS bridge for Document PiP windows. The MAIN-world floating.js cannot read
   // content-script CSS (it never appears in document.styleSheets), so this ISOLATED-world
-  // script fetches styles.css (declared in web_accessible_resources, douyin-only,
-  // use_dynamic_url) and hands the text back via a window event.
+  // script pre-fetches styles.css (declared in web_accessible_resources, douyin-only,
+  // use_dynamic_url) and hands the text back via a primitive string CustomEvent.detail
+  // (Chrome/Blink nulls cross-world Objects) prefixed with the per-request nonce.
   let cachedCss = '';
   let inflight = null;
 
@@ -24,10 +25,27 @@
     return inflight;
   }
 
-  window.addEventListener('dy-im-anchor:need-css', async () => {
-    const css = await loadCss();
+  // Pre-fetch immediately at startup so cachedCss is ready synchronously when PiP opens.
+  loadCss();
+
+  function dispatchCssReady(css, nonce) {
+    const payload = nonce ? `${nonce}\n${css || ''}` : (css || '');
     try {
-      window.dispatchEvent(new CustomEvent('dy-im-anchor:css-ready', { detail: css || '' }));
+      window.dispatchEvent(new CustomEvent('dy-im-anchor:css-ready', { detail: payload }));
     } catch (_) {}
+  }
+
+  window.addEventListener('dy-im-anchor:need-css', (e) => {
+    let nonce = typeof e?.detail === 'string' ? e.detail : '';
+    if (!nonce) {
+      try {
+        nonce = document.documentElement?.dataset?.dyCssNonce || '';
+      } catch (_) {}
+    }
+    if (cachedCss) {
+      dispatchCssReady(cachedCss, nonce);
+      return;
+    }
+    loadCss().then((css) => dispatchCssReady(css, nonce));
   });
 })();

@@ -531,6 +531,16 @@
   filter: none !important;
 }
 
+.dy-im-float-win.is-pip .dy-im-float-rz,
+.dy-im-float-win.is-pip .dy-im-float-collapse,
+.dy-im-float-win.is-pip .dy-im-float-dim {
+  display: none !important;
+}
+
+.dy-im-float-win.is-pip .dy-im-float-header {
+  cursor: default !important;
+}
+
 .dy-im-float-win.is-collapsed {
   height: auto !important;
   width: auto !important;
@@ -701,6 +711,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 10px 10px 12px;
   display: flex;
   flex-direction: column;
@@ -1110,6 +1121,7 @@
   min-height: 32px;
   max-height: 76px;
   resize: none;
+  overscroll-behavior: contain;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.07);

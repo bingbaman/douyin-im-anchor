@@ -39,7 +39,8 @@
   const recentSkippedKeys = [];
   let lastNormalSlideKey = '';
   let lastNormalSlideSince = 0;
-  let lastObservedSlideIndex = null;
+  let lastObservedSlideList = null;
+  let lastObservedSlideIndex = -1;
   let undoGraceUntil = 0;
   let pendingUndoRecordSlide = false;
   const suppressedSlideKeys = new Map(); // slideKey -> expiresAt
@@ -89,8 +90,12 @@
   }
 
   function isActivelyTyping() {
+    const now = Date.now();
+    const sharedTs =
+      typeof v2.getLastTypingActivityTs === 'function' ? Number(v2.getLastTypingActivityTs()) || 0 : 0;
+    if (sharedTs > 0 && now - sharedTs < ACTIVE_TYPING_WINDOW_MS) return true;
     if (!v2.isTypingElement()) return false;
-    return Date.now() - lastTypingActivityAt < ACTIVE_TYPING_WINDOW_MS;
+    return now - lastTypingActivityAt < ACTIVE_TYPING_WINDOW_MS;
   }
 
   function getStableFallbackKey(node) {
@@ -672,13 +677,19 @@
     if (!prefs.skipLive && !prefs.skipAds) return false;
     if (!slideInfo) return false;
 
+    // Reset slide index tracker when switching channels / slideList containers (e.g. 推荐 -> 关注)
+    if (slideInfo.slideList !== lastObservedSlideList) {
+      lastObservedSlideList = slideInfo.slideList || null;
+      lastObservedSlideIndex = -1;
+    }
+
     // Detect any backward navigation by index drop (covers wheel, touch swipe, prev button, etc.)
     const obsIdx =
       typeof slideInfo.currentIndex === 'number'
         ? slideInfo.currentIndex
         : (typeof slideInfo.activeIndex === 'number' ? slideInfo.activeIndex : null);
     if (obsIdx !== null) {
-      if (lastObservedSlideIndex !== null && obsIdx < lastObservedSlideIndex) {
+      if (lastObservedSlideIndex >= 0 && obsIdx < lastObservedSlideIndex) {
         if (slideInfo.slideKey) suppressSlideKey(slideInfo.slideKey);
         markManualBackwardNav();
       }
@@ -772,6 +783,8 @@
     if (isActivelyTyping()) return 'typing';
     if (isActivelyHoveringOverlay()) return 'hovering_overlay';
     if (v2.isCommentDrawerOpen({ excludeModal: true })) return 'comment_open';
+    const chatState = v2.chatVideo?.getState?.();
+    if (chatState?.forwardPopoverOpen || chatState?.isForwarding) return 'forwarding';
     if (video && video.paused && !video.ended) return 'user_paused';
     return '';
   }
@@ -1190,7 +1203,7 @@
     // Ignore synthetic/untrusted pointerover (e.g. F5 Quick Forward hover trigger on share button)
     if (!e.isTrusted) return;
     const t = e.target;
-    if (!(t instanceof Element)) {
+    if (!(t && t.nodeType === 1)) {
       clearHoverOverlay();
       return;
     }
@@ -1209,14 +1222,14 @@
   function onPointerDownScrub(e) {
     if (!e.isTrusted) return;
     const t = e.target;
-    if (t instanceof Element && t.closest('[class*="progress"], .xgplayer-progress, .douyin-player-progress')) {
+    if (t && t.nodeType === 1 && t.closest('[class*="progress"], .xgplayer-progress, .douyin-player-progress')) {
       lastUserScrubAt = Date.now();
     }
   }
 
   function onTypingActivity(e) {
     const t = e.target;
-    if (t instanceof Element && v2.isTypingElement(t)) {
+    if (t && t.nodeType === 1 && v2.isTypingElement(t)) {
       lastTypingActivityAt = Date.now();
     } else if (
       e.type === 'keydown' &&
@@ -1241,9 +1254,10 @@
   }
 
   function onWheelBackwardNav(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
     if (!e.isTrusted || e.deltaY >= -8 || isImModalOpen()) return;
     const t = e.target;
-    if (t instanceof Element) {
+    if (t && t.nodeType === 1) {
       if (v2.isInsideCompanionUi(t)) return;
       if (t.closest('[data-e2e="im-dialog"], .messageMessageListlist, #videoSideCard, [data-e2e="comment-list"]')) return;
     }
@@ -1253,7 +1267,7 @@
   function onClickPrevBtnNav(e) {
     if (!e.isTrusted || isImModalOpen()) return;
     const t = e.target;
-    if (t instanceof Element && t.closest('.xgplayer-playswitch-prev') && !v2.isInsideModal(t)) {
+    if (t && t.nodeType === 1 && t.closest('.xgplayer-playswitch-prev') && !v2.isInsideModal(t)) {
       markManualBackwardNav();
     }
   }

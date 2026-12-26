@@ -31,14 +31,41 @@
   }
 
   // Full-document `[class*=...]` substring scans are expensive on Douyin's huge DOM:
-  // only fall back to them when the exact class is absent, and at most once per interval.
+  // only fall back to them when an IM dialog is mounted or a mutation hints a messageMessageList node.
   const FALLBACK_SCAN_MIN_INTERVAL_MS = 1500;
   let lastFallbackScanTs = 0;
+  let sawMessageListClassHint = false;
+
+  const attachedLists = new WeakMap();
+  const activeControllers = new Set();
+
+  function pickPreferredMessageList(lists) {
+    if (!lists || lists.length === 0) return null;
+    for (let i = 0; i < lists.length; i++) {
+      const el = lists[i];
+      if (el && el.isConnected && el.offsetWidth > 0 && el.offsetHeight > 0) {
+        return el;
+      }
+    }
+    return lists[0] || null;
+  }
 
   function getPrimaryMessageList() {
     const fast = document.getElementsByClassName(LIST_CLASS);
-    if (fast.length > 0) return fast[0];
-    return document.querySelector(LIST_FALLBACK_SELECTOR);
+    if (fast.length > 0) return pickPreferredMessageList(fast);
+    if (activeControllers.size > 0) {
+      const activeLists = [];
+      for (const ctrl of activeControllers) {
+        if (!ctrl.destroyed && ctrl.list && ctrl.list.isConnected) {
+          activeLists.push(ctrl.list);
+        }
+      }
+      if (activeLists.length > 0) return pickPreferredMessageList(activeLists);
+    }
+    if (!sawMessageListClassHint && !document.querySelector('[data-e2e="im-dialog"]')) {
+      return null;
+    }
+    return pickPreferredMessageList(document.querySelectorAll(LIST_FALLBACK_SELECTOR));
   }
 
   function loadSettings() {
@@ -60,9 +87,65 @@
     } catch (_) {}
   }
 
-  function loadAnchorStore() {
+  function hashScopeId(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return `u_${(h >>> 0).toString(36)}`;
+  }
+
+  function detectAccountScopeKey() {
     try {
-      const raw = localStorage.getItem(STORAGE_ANCHORS_KEY);
+      const v2Key = window.__DY_IM_ANCHOR_V1__?.v2?.getAccountScopeKey?.();
+      if (typeof v2Key === 'string' && v2Key && v2Key !== 'default') {
+        return v2Key;
+      }
+    } catch (_) {}
+    try {
+      const selfLink = document.querySelector(
+        'header a[href*="/user/MS4w"], [data-e2e="douyin-header"] a[href*="/user/MS4w"], [data-e2e="user-info-avatar"] a[href*="/user/MS4w"]'
+      );
+      const href = selfLink?.getAttribute?.('href') || '';
+      const m = href.match(/\/user\/(MS4w[A-Za-z0-9_-]{8,})/);
+      if (m && m[1]) return hashScopeId(m[1]);
+    } catch (_) {}
+    try {
+      const list = getPrimaryMessageList();
+      if (list) {
+        let f = getReactFiber(list);
+        for (let i = 0; i < 16 && f; i++, f = f.return) {
+          const props = f.memoizedProps;
+          const uid =
+            props?.currentUserId ||
+            props?.selfUserId ||
+            props?.curConversation?.selfUserId ||
+            props?.userInfo?.uid ||
+            props?.userInfo?.secUid ||
+            props?.userInfo?.sec_uid ||
+            '';
+          if (uid) return hashScopeId(uid);
+        }
+      }
+    } catch (_) {}
+    return 'default';
+  }
+
+  function getAnchorStorageKey() {
+    const scope = detectAccountScopeKey();
+    return scope && scope !== 'default'
+      ? `${STORAGE_ANCHORS_KEY}:${scope}`
+      : STORAGE_ANCHORS_KEY;
+  }
+
+  let activeAnchorStorageKey = STORAGE_ANCHORS_KEY;
+
+  function loadAnchorStore(storageKey = activeAnchorStorageKey) {
+    try {
+      const raw = localStorage.getItem(storageKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') return parsed;
@@ -78,23 +161,31 @@
     return Object.fromEntries(entries.slice(0, MAX_STORED_CONVS));
   }
 
+  function syncAnchorStoreScope() {
+    const nextKey = getAnchorStorageKey();
+    if (nextKey !== activeAnchorStorageKey) {
+      activeAnchorStorageKey = nextKey;
+      anchorStore = pruneAnchorStore(loadAnchorStore(nextKey));
+    }
+    return activeAnchorStorageKey;
+  }
+
   // Read-merge-write so multiple Douyin tabs never clobber each other's anchors,
   // and prune the in-memory copy too (not only the serialized one).
   function writeAnchor(convId, anchor) {
     if (!convId) return;
-    const next = { ...loadAnchorStore() };
+    const storageKey = syncAnchorStoreScope();
+    const next = { ...loadAnchorStore(storageKey) };
     if (anchor) next[convId] = anchor;
     else delete next[convId];
     anchorStore = pruneAnchorStore(next);
     try {
-      localStorage.setItem(STORAGE_ANCHORS_KEY, JSON.stringify(anchorStore));
+      localStorage.setItem(storageKey, JSON.stringify(anchorStore));
     } catch (_) {}
   }
 
   const settings = loadSettings();
-  let anchorStore = pruneAnchorStore(loadAnchorStore());
-  const attachedLists = new WeakMap();
-  const activeControllers = new Set();
+  let anchorStore = {};
 
   function syncAllToolbars() {
     for (const ctrl of activeControllers) {
@@ -104,8 +195,9 @@
 
   // Cross-tab sync for anchors & lock setting
   window.addEventListener('storage', (e) => {
-    if (e.key === STORAGE_ANCHORS_KEY) {
-      anchorStore = pruneAnchorStore(loadAnchorStore());
+    const key = syncAnchorStoreScope();
+    if (e.key === key || e.key === STORAGE_ANCHORS_KEY) {
+      anchorStore = pruneAnchorStore(loadAnchorStore(key));
       syncAllToolbars();
     } else if (e.key === STORAGE_SETTINGS_KEY) {
       settings.lockEnabled = loadSettings().lockEnabled;
@@ -201,11 +293,15 @@
     if (!result.convId) {
       const pageRoot = list.closest('.StackLayoutpagespageRoot, [class*="StackLayoutpagespageRoot"]') || document;
       const userEl = pageRoot.querySelector('.StackLayoutStackChatHeaderuser, [class*="StackChatHeaderuser"]');
-      const name = (userEl?.innerText || '').trim().replace(/\s+/g, ' ');
+      const rawHeader = (userEl?.innerText || userEl?.textContent || '').trim();
+      const name = (rawHeader.split(/[\r\n]+/)[0] || '').trim().replace(/\s+/g, ' ');
       result.convId = name ? `name:${name}` : 'default';
     }
     return result;
   }
+
+  activeAnchorStorageKey = getAnchorStorageKey();
+  anchorStore = pruneAnchorStore(loadAnchorStore(activeAnchorStorageKey));
 
   // Cached per-element check to avoid getComputedStyle() layout/style recalcs on every scroll frame
   function isReverseList(list, forceRefresh = false) {
@@ -223,14 +319,14 @@
   function getDistFromBottom(list) {
     const st = rawGetScrollTop(list);
     if (isReverseList(list)) {
-      return Math.abs(st);
+      return Math.max(0, -st);
     }
     return Math.max(0, list.scrollHeight - list.clientHeight - st);
   }
 
   function targetTopToDistFromBottom(list, top) {
     if (isReverseList(list)) {
-      return Math.abs(top);
+      return Math.max(0, -top);
     }
     return Math.max(0, list.scrollHeight - list.clientHeight - top);
   }
@@ -493,6 +589,7 @@
 
     getAnchor() {
       this.refreshConvId();
+      syncAnchorStoreScope();
       return anchorStore[this.convId] || null;
     }
 
@@ -600,11 +697,14 @@
 
     onBlockedJump() {
       this.captureBeforeJumpToBottom();
-      const focal = pickViewportAnchorElement(this.list);
-      if (focal) {
-        const liveViewportAnchor = extractAnchorFromElement(this.list, focal, 'live', false);
-        if (liveViewportAnchor) {
-          this.startStabilize(liveViewportAnchor, 950);
+      // Preserve 120Hz trackpad momentum scroll when user scrolled very recently
+      if (Date.now() - this.lastUserScrollGestureTs >= 250) {
+        const focal = pickViewportAnchorElement(this.list);
+        if (focal) {
+          const liveViewportAnchor = extractAnchorFromElement(this.list, focal, 'live', false);
+          if (liveViewportAnchor) {
+            this.startStabilize(liveViewportAnchor, 950);
+          }
         }
       }
 
@@ -1307,6 +1407,7 @@
       };
 
       const onPointerDownOnList = (e) => {
+        if (e.button !== 0 || e.ctrlKey) return;
         if (this.isInsideOurUi(e.target)) return;
         this.cancelOngoingAnimations();
 
@@ -1330,6 +1431,17 @@
         }
       };
 
+      const onWindowPointerMove = (e) => {
+        if (
+          this.isDraggingScrollbar &&
+          e.pointerType !== 'touch' &&
+          typeof e.buttons === 'number' &&
+          (e.buttons & 1) === 0
+        ) {
+          this.isDraggingScrollbar = false;
+        }
+      };
+
       const onWindowPointerUp = () => {
         if (this.isDraggingScrollbar) {
           this.isDraggingScrollbar = false;
@@ -1344,6 +1456,7 @@
       };
 
       const onContextMenuOnList = (e) => {
+        this.isDraggingScrollbar = false;
         if (this.isInsideOurUi(e.target)) return;
         const msgEl = e.target && e.target.closest ? e.target.closest('[data-message-id]') : null;
         if (msgEl && list.contains(msgEl)) {
@@ -1363,6 +1476,7 @@
       };
 
       const onWrapperPointerDown = (e) => {
+        if (e.button !== 0 || e.ctrlKey) return;
         const target = e.target;
         if (!(target instanceof Element) || target === list) return;
         if (this.isInsideOurUi(target)) return;
@@ -1389,7 +1503,8 @@
       };
 
       const onKeyDownOnList = (e) => {
-        if (e.key === 'End') {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'End' || (e.metaKey && e.key === 'ArrowDown')) {
           this.lastUserBottomIntentTs = Date.now();
         }
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
@@ -1398,9 +1513,13 @@
         }
       };
 
-      const onScroll = () => {
+      const onScroll = (e) => {
         if (this.isDraggingScrollbar) {
-          this.lastUserScrollGestureTs = Date.now();
+          if (e && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+            this.isDraggingScrollbar = false;
+          } else {
+            this.lastUserScrollGestureTs = Date.now();
+          }
         }
         const currDist = getDistFromBottom(list);
         const prevDist = Math.max(this.lastKnownDist, this.lastStableDist);
@@ -1486,9 +1605,13 @@
       list.addEventListener('contextmenu', onContextMenuOnList, true);
       list.addEventListener('keydown', onKeyDownOnList, true);
       list.addEventListener('scroll', onScroll, { passive: true });
+      window.addEventListener('pointermove', onWindowPointerMove, { passive: true, capture: true });
       window.addEventListener('pointerup', onWindowPointerUp, true);
+      window.addEventListener('mouseup', onWindowPointerUp, true);
       window.addEventListener('pointercancel', onWindowBlurOrCancel, true);
+      window.addEventListener('contextmenu', onWindowBlurOrCancel, true);
       window.addEventListener('blur', onWindowBlurOrCancel);
+      document.addEventListener('visibilitychange', onWindowBlurOrCancel);
       if (wrapper) {
         wrapper.addEventListener('pointerdown', onWrapperPointerDown, true);
       }
@@ -1507,9 +1630,13 @@
         list.removeEventListener('contextmenu', onContextMenuOnList, true);
         list.removeEventListener('keydown', onKeyDownOnList, true);
         list.removeEventListener('scroll', onScroll);
+        window.removeEventListener('pointermove', onWindowPointerMove, true);
         window.removeEventListener('pointerup', onWindowPointerUp, true);
+        window.removeEventListener('mouseup', onWindowPointerUp, true);
         window.removeEventListener('pointercancel', onWindowBlurOrCancel, true);
+        window.removeEventListener('contextmenu', onWindowBlurOrCancel, true);
         window.removeEventListener('blur', onWindowBlurOrCancel);
+        document.removeEventListener('visibilitychange', onWindowBlurOrCancel);
         if (wrapper) {
           wrapper.removeEventListener('pointerdown', onWrapperPointerDown, true);
         }
@@ -1542,18 +1669,26 @@
     }
   }
 
-  function scanAndAttach() {
-    let lists = document.getElementsByClassName(LIST_CLASS);
-    if (lists.length === 0) {
-      const wait = FALLBACK_SCAN_MIN_INTERVAL_MS - (Date.now() - lastFallbackScanTs);
-      if (wait > 0) {
-        // Trailing scan so a list mounted during the throttle window is still attached
-        scheduleScan(wait + 20);
-        return;
-      }
-      lastFallbackScanTs = Date.now();
-      lists = document.querySelectorAll(LIST_FALLBACK_SELECTOR);
+  function queryMessageLists(forceFallback = false) {
+    const fast = document.getElementsByClassName(LIST_CLASS);
+    if (fast.length > 0) return fast;
+    const hasImDialog = !!document.querySelector('[data-e2e="im-dialog"]');
+    if (!forceFallback && !hasImDialog && !sawMessageListClassHint) {
+      return fast;
     }
+    const wait = FALLBACK_SCAN_MIN_INTERVAL_MS - (Date.now() - lastFallbackScanTs);
+    if (!forceFallback && wait > 0) {
+      scheduleScan(wait + 20);
+      return null;
+    }
+    lastFallbackScanTs = Date.now();
+    sawMessageListClassHint = false;
+    return document.querySelectorAll(LIST_FALLBACK_SELECTOR);
+  }
+
+  function scanAndAttach(forceFallback = false) {
+    const lists = queryMessageLists(forceFallback);
+    if (!lists) return;
     for (let i = 0; i < lists.length; i++) {
       const list = lists[i];
       const existing = attachedLists.get(list);
@@ -1567,34 +1702,56 @@
 
   // Throttled scan: prevents querySelector churn while Douyin danmaku / timers mutate DOM at 60fps
   let scanTimer = 0;
-  let pendingHiddenScan = false;
+  let pendingVisibilityScan = false;
   function scheduleScan(delayMs = 220) {
+    if (document.hidden) {
+      pendingVisibilityScan = true;
+      return;
+    }
     if (scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = 0;
       if (document.hidden) {
-        pendingHiddenScan = true;
+        pendingVisibilityScan = true;
         return;
       }
-      scanAndAttach();
+      scanAndAttach(false);
     }, delayMs);
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && pendingHiddenScan) {
-      pendingHiddenScan = false;
+    if (document.hidden) {
+      if (scanTimer) {
+        clearTimeout(scanTimer);
+        scanTimer = 0;
+        pendingVisibilityScan = true;
+      }
+      return;
+    }
+    if (activeControllers.size > 0) {
+      for (const ctrl of activeControllers) {
+        if (ctrl.destroyed) continue;
+        if (!ctrl.list.isConnected) {
+          ctrl.scheduleDetachCheck();
+        } else {
+          ctrl.cancelDetachCheck();
+        }
+      }
+    }
+    if (pendingVisibilityScan) {
+      pendingVisibilityScan = false;
       scheduleScan(60);
     }
   });
 
   const rootObserver = new MutationObserver((mutations) => {
-    let sawStructuralAddition = false;
-
-    // Background tab with no attached chat list: just remember to scan once visible again
-    if (document.hidden && activeControllers.size === 0) {
-      pendingHiddenScan = true;
+    // True 0Hz background: always defer observer work while tab is hidden (even when controllers are attached)
+    if (document.hidden) {
+      pendingVisibilityScan = true;
       return;
     }
+
+    let sawStructuralAddition = false;
 
     if (activeControllers.size > 0) {
       for (const ctrl of activeControllers) {
@@ -1612,8 +1769,13 @@
       for (let j = 0; j < added.length; j++) {
         const n = added[j];
         if (n.nodeType !== 1) continue;
+        const cls = typeof n.className === 'string' ? n.className : '';
+        const isMsgListHint = cls.includes('messageMessageList');
+        if (isMsgListHint) {
+          sawMessageListClassHint = true;
+        }
         // Skip leaf nodes (danmaku spans, timestamps, counters)
-        if (n.childElementCount === 0 && !n.classList.contains(LIST_CLASS)) continue;
+        if (n.childElementCount === 0 && !n.classList.contains(LIST_CLASS) && !isMsgListHint) continue;
 
         sawStructuralAddition = true;
         if (activeControllers.size > 0) {
@@ -1633,18 +1795,21 @@
 
   if (document.body) {
     rootObserver.observe(document.body, { childList: true, subtree: true });
-    scanAndAttach();
+    scanAndAttach(false);
   } else {
     document.addEventListener('DOMContentLoaded', () => {
       rootObserver.observe(document.body, { childList: true, subtree: true });
-      scanAndAttach();
+      scanAndAttach(false);
     });
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '2.2.0',
+    version: '2.3.0',
     getSettings: () => ({ ...settings }),
-    getStore: () => ({ ...anchorStore }),
+    getStore: () => {
+      syncAnchorStoreScope();
+      return { ...anchorStore };
+    },
     getPrimaryList: getPrimaryMessageList,
     getReactFiber,
     getController: () => {
@@ -1684,6 +1849,6 @@
     },
     flashHighlight,
     syncAllToolbars,
-    rescan: scanAndAttach,
+    rescan: () => scanAndAttach(true),
   };
 })();

@@ -90,12 +90,32 @@
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   }
 
+  function isMacPlatform() {
+    if (typeof API.v2?.IS_MAC === 'boolean') return API.v2.IS_MAC;
+    try {
+      return /(Mac|iPhone|iPad|iPod)/i.test(
+        navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || ''
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+  }
+
   function getFirstUrl(obj) {
     if (!obj) return '';
-    if (typeof obj === 'string') return obj;
-    if (Array.isArray(obj.url_list) && obj.url_list[0]) return obj.url_list[0];
-    if (Array.isArray(obj.urlList) && obj.urlList[0]) return obj.urlList[0];
-    return '';
+    let candidate = '';
+    if (typeof obj === 'string') {
+      candidate = obj;
+    } else if (Array.isArray(obj.url_list)) {
+      candidate = obj.url_list.find((u) => isSafeHttpUrl(u)) || '';
+    } else if (Array.isArray(obj.urlList)) {
+      candidate = obj.urlList.find((u) => isSafeHttpUrl(u)) || '';
+    }
+    return isSafeHttpUrl(candidate) ? candidate.trim() : '';
   }
 
   function getMessagePlainSummary(m) {
@@ -155,14 +175,27 @@
     if (!meta.avatar) {
       const pageRoot = list.closest('.StackLayoutpagespageRoot, [class*="StackLayoutpagespageRoot"]') || document;
       const img = pageRoot.querySelector('.StackLayoutStackChatHeaderuser img');
-      if (img?.src) meta.avatar = img.src;
+      if (img?.src && isSafeHttpUrl(img.src)) meta.avatar = img.src;
     }
     return meta;
   }
 
-  function findChatInputControls() {
-    const editorEl = document.getElementsByClassName('messageEditorinputArea')[0] || document.querySelector('.messageEditorinputArea');
-    const sendBtn = document.getElementsByClassName('e2e-send-msg-btn')[0] || document.querySelector('.e2e-send-msg-btn');
+  function findChatInputControls(list) {
+    const scopeRoot =
+      list?.closest?.('.StackLayoutpagespageRoot, [class*="StackLayoutpagespageRoot"], [data-e2e="im-dialog"]') ||
+      null;
+    const editorEl =
+      (scopeRoot &&
+        (scopeRoot.getElementsByClassName('messageEditorinputArea')[0] ||
+          scopeRoot.querySelector('.messageEditorinputArea'))) ||
+      document.getElementsByClassName('messageEditorinputArea')[0] ||
+      document.querySelector('.messageEditorinputArea');
+    const sendBtn =
+      (scopeRoot &&
+        (scopeRoot.getElementsByClassName('e2e-send-msg-btn')[0] ||
+          scopeRoot.querySelector('.e2e-send-msg-btn'))) ||
+      document.getElementsByClassName('e2e-send-msg-btn')[0] ||
+      document.querySelector('.e2e-send-msg-btn');
     let editorObj = null;
     let refStateHook = null;
 
@@ -235,17 +268,24 @@
       this.pipWin = null;
       this.pollTimer = 0;
       this.pollTimerMs = 0;
+      this.pollTimerWin = null;
       this.listObserver = null;
       this.observedList = null;
       this.moPollTimer = 0;
       this.moPollWin = null;
+      this.postSendRefreshTimer = 0;
+      this.postSendRefreshWin = null;
+      this.sendAnimTimer = 0;
+      this.sendAnimWin = null;
+      this.miniToastWin = null;
+      this._activeHostWaits = new Set();
       this.resizeRaf = 0;
       this.clickExpandAt = 0;
       this.draftConvId = '';
       this.lastFastKey = '';
       this.lastSignature = '';
       this.lastConvId = '';
-      this.lastRecalledCount = 0;
+      this.lastRecalledSig = '';
       this.lastOpponentName = '';
       this.lastRecordedFriendKey = '';
       this.lastRenderedTs = 0;
@@ -290,6 +330,97 @@
           this.pollOnce(false, false);
         }
       });
+      document.addEventListener('fullscreenchange', () => {
+        if (!this.state.open || this.pipWin) return;
+        this.closeContextMenu();
+        this.syncMountContainer();
+        this.clampIntoViewport();
+      });
+    }
+
+    getMountContainer() {
+      try {
+        const fs = document.fullscreenElement;
+        if (fs && fs.nodeType === 1) return fs;
+      } catch (_) {}
+      return document.body || document.documentElement;
+    }
+
+    syncMountContainer() {
+      if (this.pipWin || !this.el?.win) return;
+      const target = this.getMountContainer();
+      if (target && this.el.win.parentNode !== target) {
+        target.appendChild(this.el.win);
+      }
+    }
+
+    notifyTypingActivity() {
+      try {
+        API.v2?.notifyTypingActivity?.();
+      } catch (_) {}
+    }
+
+    hostWait(ms) {
+      return new Promise((resolve) => {
+        const w = this.getHostWin();
+        let done = false;
+        let tid = 0;
+        const entry = {
+          win: w,
+          cancelAndResolve: () => {
+            if (done) return;
+            done = true;
+            this._activeHostWaits.delete(entry);
+            try {
+              (entry.win || window).clearTimeout(tid);
+            } catch (_) {}
+            resolve();
+          },
+        };
+        this._activeHostWaits.add(entry);
+        try {
+          tid = (w || window).setTimeout(entry.cancelAndResolve, ms);
+        } catch (_) {
+          entry.win = window;
+          tid = window.setTimeout(entry.cancelAndResolve, ms);
+        }
+      });
+    }
+
+    clearHostTimers(targetWin) {
+      if (!targetWin) return;
+      if (this.pollTimer && this.pollTimerWin === targetWin) {
+        this.clearPollInterval();
+      }
+      if (this.moPollTimer && this.moPollWin === targetWin) {
+        this.cancelMutationPoll();
+      }
+      if (this.postSendRefreshTimer && this.postSendRefreshWin === targetWin) {
+        try {
+          targetWin.clearTimeout(this.postSendRefreshTimer);
+        } catch (_) {}
+        this.postSendRefreshTimer = 0;
+        this.postSendRefreshWin = null;
+      }
+      if (this.sendAnimTimer && this.sendAnimWin === targetWin) {
+        try {
+          targetWin.clearTimeout(this.sendAnimTimer);
+        } catch (_) {}
+        this.sendAnimTimer = 0;
+        this.sendAnimWin = null;
+      }
+      if (this.miniToastTimer && this.miniToastWin === targetWin) {
+        try {
+          targetWin.clearTimeout(this.miniToastTimer);
+        } catch (_) {}
+        this.miniToastTimer = 0;
+        this.miniToastWin = null;
+      }
+      for (const entry of Array.from(this._activeHostWaits)) {
+        if (entry.win === targetWin) {
+          entry.cancelAndResolve();
+        }
+      }
     }
 
     // rAF on the window that actually hosts the float (PiP window when open): the opener's rAF
@@ -356,7 +487,7 @@
 
       const dimBtn = document.createElement('button');
       dimBtn.type = 'button';
-      dimBtn.className = 'dy-im-float-icon-btn';
+      dimBtn.className = 'dy-im-float-icon-btn dy-im-float-dim';
       dimBtn.appendChild(createSvg('dim', 13));
       dimBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -383,7 +514,7 @@
 
       const collapseBtn = document.createElement('button');
       collapseBtn.type = 'button';
-      collapseBtn.className = 'dy-im-float-icon-btn';
+      collapseBtn.className = 'dy-im-float-icon-btn dy-im-float-collapse';
       collapseBtn.title = '折叠/展开悬浮窗（双击标题栏也可切换）';
       collapseBtn.appendChild(createSvg('min', 13));
       collapseBtn.addEventListener('click', (e) => {
@@ -494,10 +625,12 @@
       };
 
       input.addEventListener('input', syncInputUi);
+      input.addEventListener('focus', () => this.notifyTypingActivity());
       // Remember which conversation a draft was started in, so it can't silently go to another friend.
       // Prefer the conversation currently rendered in the float (lastConvId) over getLiveConvId() so
       // typing during a poll-lag window still binds to the friend the user is looking at.
       input.addEventListener('input', () => {
+        this.notifyTypingActivity();
         if (!input.value.trim()) {
           this.draftConvId = '';
         } else if (!this.draftConvId) {
@@ -505,17 +638,60 @@
           this.draftConvId = shownConvId || this.getLiveConvId();
         }
       });
+      input.addEventListener('paste', (e) => {
+        this.notifyTypingActivity();
+        const cd = e.clipboardData;
+        if (!cd) return;
+        const plainText = typeof cd.getData === 'function' ? cd.getData('text/plain') : '';
+        if (plainText && plainText.trim()) return;
+        let hasImage = false;
+        if (cd.items && cd.items.length) {
+          for (let i = 0; i < cd.items.length; i++) {
+            const it = cd.items[i];
+            if (it && typeof it.type === 'string' && it.type.startsWith('image/')) {
+              hasImage = true;
+              break;
+            }
+          }
+        }
+        if (!hasImage && cd.files && cd.files.length) {
+          for (let i = 0; i < cd.files.length; i++) {
+            const f = cd.files[i];
+            if (f && typeof f.type === 'string' && f.type.startsWith('image/')) {
+              hasImage = true;
+              break;
+            }
+          }
+        }
+        if (!hasImage && Array.isArray(cd.types)) {
+          hasImage = cd.types.some((t) => typeof t === 'string' && t.startsWith('image/'));
+        }
+        if (hasImage) {
+          const pasteKey = isMacPlatform() ? '⌘V' : 'Ctrl+V';
+          this.showMiniToast(`悬浮窗暂不支持直接贴图，请切回右侧主聊天框按 ${pasteKey} 发送`);
+        }
+      });
       // Isolate typing from Douyin global video hotkeys (Space/M/X/Z/Arrow keys on keydown/keyup/keypress)
       input.addEventListener('keyup', (e) => e.stopPropagation());
       input.addEventListener('keypress', (e) => e.stopPropagation());
       input.addEventListener('keydown', (e) => {
         e.stopPropagation();
+        this.notifyTypingActivity();
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape' && this.replyTarget) {
           e.preventDefault();
           this.clearReplyTarget();
           return;
         }
-        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        if (
+          e.key === 'Enter' &&
+          !e.shiftKey &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.isComposing &&
+          e.keyCode !== 229
+        ) {
           e.preventDefault();
           this.sendQuickReply();
         }
@@ -533,8 +709,13 @@
         return h;
       });
 
+      // Prevent wheel events inside the floating window from bubbling to Douyin's feed switcher
+      win.addEventListener('wheel', (e) => {
+        if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+      }, { passive: true });
+
       win.append(shimmer, sheen, header, miniToast, bodyWrap, replyWrap, footer, ...resizeHandles);
-      document.body.appendChild(win);
+      (this.getMountContainer() || document.body).appendChild(win);
 
       this.el = {
         win,
@@ -660,6 +841,7 @@
 
       document.addEventListener('keydown', (e) => {
         if (!this.state.open) return;
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape' && this.ctxMenuEl) {
           this.closeContextMenu();
         }
@@ -725,6 +907,7 @@
 
       // Drag by header
       header.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.ctrlKey) return;
         if (this.pipWin) return;
         if (e.target.closest('button')) return;
         e.preventDefault();
@@ -747,8 +930,8 @@
             win.classList.add('is-dragging');
           }
           if (!moved) return;
-          const nextLeft = Math.max(8, Math.min(window.innerWidth - rect.width - 8, origLeft + dx));
-          const nextTop = Math.max(8, Math.min(window.innerHeight - 44, origTop + dy));
+          const nextLeft = Math.max(8, Math.min(Math.max(8, window.innerWidth - rect.width - 8), origLeft + dx));
+          const nextTop = Math.max(8, Math.min(Math.max(8, window.innerHeight - 44), origTop + dy));
           this.state.x = Math.round(nextLeft);
           this.state.y = Math.round(nextTop);
           win.style.left = `${this.state.x}px`;
@@ -787,6 +970,7 @@
       // 8-direction resize handles
       for (const handle of resizeHandles) {
         handle.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0 || e.ctrlKey) return;
           if (this.pipWin || this.state.collapsed) return;
           e.preventDefault();
           e.stopPropagation();
@@ -799,8 +983,10 @@
           const origTop = rect.top;
           const origW = rect.width;
           const origH = rect.height;
-          const maxH = Math.min(MAX_H, window.innerHeight - 20);
-          const maxW = Math.min(MAX_W, window.innerWidth - 20);
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const maxH = Math.min(MAX_H, Math.max(MIN_H, vh - 16));
+          const maxW = Math.min(MAX_W, Math.max(MIN_W, vw - 16));
 
           this.isDraggingOrResizing = true;
           let finished = false;
@@ -821,7 +1007,8 @@
             let nextH = origH;
 
             if (dir.includes('e')) {
-              nextW = Math.max(MIN_W, Math.min(maxW, origW + dx));
+              const eastMaxW = Math.min(maxW, Math.max(MIN_W, vw - origLeft - 8));
+              nextW = Math.max(MIN_W, Math.min(eastMaxW, origW + dx));
             }
             if (dir.includes('w')) {
               const proposedW = Math.max(MIN_W, Math.min(maxW, origW - dx));
@@ -834,7 +1021,8 @@
               }
             }
             if (dir.includes('s')) {
-              nextH = Math.max(MIN_H, Math.min(maxH, origH + dy));
+              const southMaxH = Math.min(maxH, Math.max(MIN_H, vh - origTop - 8));
+              nextH = Math.max(MIN_H, Math.min(southMaxH, origH + dy));
             }
             if (dir.includes('n')) {
               const proposedH = Math.max(MIN_H, Math.min(maxH, origH - dy));
@@ -847,8 +1035,8 @@
               }
             }
 
-            nextLeft = Math.max(8, Math.min(window.innerWidth - nextW - 8, nextLeft));
-            nextTop = Math.max(8, Math.min(window.innerHeight - nextH - 8, nextTop));
+            nextLeft = Math.max(8, Math.min(Math.max(8, vw - nextW - 8), nextLeft));
+            nextTop = Math.max(8, Math.min(Math.max(8, vh - nextH - 8), nextTop));
 
             this.state.x = Math.round(nextLeft);
             this.state.y = Math.round(nextTop);
@@ -901,24 +1089,47 @@
         win.style.top = 'auto';
       }
       this.clampIntoViewport();
-      this._updateTiers?.(this.state.w, this.state.h);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const effW = vw > 0 ? Math.min(this.state.w, Math.max(MIN_W, vw - 16)) : this.state.w;
+      const effH = vh > 0 ? Math.min(this.state.h, Math.max(MIN_H, vh - 16)) : this.state.h;
+      this._updateTiers?.(effW, effH);
     }
 
     clampIntoViewport() {
       if (this.pipWin || !this.state.open) return;
       const { win } = this.el;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (vw <= 0 || vh <= 0) return;
+
+      const effW = Math.round(Math.min(this.state.w, Math.max(MIN_W, vw - 16)));
+      const effH = Math.round(Math.min(this.state.h, Math.max(MIN_H, vh - 16)));
+      win.style.width = `${effW}px`;
+      win.style.height = `${effH}px`;
+
       if (typeof this.state.x === 'number' && typeof this.state.y === 'number') {
-        const w = this.state.collapsed ? 180 : this.state.w;
-        const h = this.state.collapsed ? 44 : this.state.h;
-        const clampedX = Math.max(8, Math.min(window.innerWidth - w - 8, this.state.x));
-        const clampedY = Math.max(8, Math.min(window.innerHeight - h - 8, this.state.y));
+        const w = this.state.collapsed ? 180 : effW;
+        const h = this.state.collapsed ? 44 : effH;
+        const clampedX = Math.round(Math.max(8, Math.min(Math.max(8, vw - w - 8), this.state.x)));
+        const clampedY = Math.round(Math.max(8, Math.min(Math.max(8, vh - h - 8), this.state.y)));
         if (clampedX !== this.state.x || clampedY !== this.state.y) {
           this.state.x = clampedX;
           this.state.y = clampedY;
           win.style.left = `${clampedX}px`;
           win.style.top = `${clampedY}px`;
         }
+      } else {
+        const w = this.state.collapsed ? 180 : effW;
+        const h = this.state.collapsed ? 44 : effH;
+        const clampedRight = Math.round(Math.max(8, Math.min(348, vw - w - 8)));
+        const clampedBottom = Math.round(Math.max(8, Math.min(18, vh - h - 8)));
+        win.style.right = `${clampedRight}px`;
+        win.style.bottom = `${clampedBottom}px`;
+        win.style.left = 'auto';
+        win.style.top = 'auto';
       }
+      this._updateTiers?.(effW, effH);
       this.cachedWinRect = win.getBoundingClientRect();
     }
 
@@ -951,6 +1162,7 @@
       this.state.open = true;
       this.state.collapsed = false;
       saveFloatState(this.state);
+      this.syncMountContainer();
       this.applyGeometry();
       this.applyVisibility();
 
@@ -972,25 +1184,30 @@
     resetRenderCache() {
       this.lastFastKey = '';
       this.lastSignature = '';
-      this.lastRecalledCount = 0;
+      this.lastRecalledSig = '';
       this.lastRenderedTs = 0;
       this.renderedIds = [];
     }
 
     close() {
+      this.state.open = false;
+      clearTimeout(this.dimTimer);
+      clearTimeout(this.wakeTimer);
       this.closeContextMenu();
       this.clearReplyTarget();
+      this.clearHostTimers(this.pipWin);
+      this.clearHostTimers(window);
       try {
         if (this.el.win.contains(this.getHostDoc().activeElement)) {
           this.getHostDoc().activeElement?.blur?.();
         }
       } catch (_) {}
       if (this.pipWin) {
+        const closingPip = this.pipWin;
         try {
-          this.pipWin.close();
+          closingPip.close();
         } catch (_) {}
       }
-      this.state.open = false;
       this.isPointerActive = false;
       this.isHovered = false;
       saveFloatState(this.state);
@@ -1005,12 +1222,31 @@
 
     showMiniToast(text) {
       const { miniToast } = this.el;
-      clearTimeout(this.miniToastTimer);
+      if (this.miniToastTimer) {
+        try {
+          (this.miniToastWin || window).clearTimeout(this.miniToastTimer);
+        } catch (_) {}
+        this.miniToastTimer = 0;
+        this.miniToastWin = null;
+      }
       miniToast.textContent = text;
       miniToast.classList.add('is-visible');
-      this.miniToastTimer = setTimeout(() => {
-        miniToast.classList.remove('is-visible');
-      }, 1700);
+      const hostWin = this.getHostWin();
+      this.miniToastWin = hostWin;
+      try {
+        this.miniToastTimer = hostWin.setTimeout(() => {
+          this.miniToastTimer = 0;
+          this.miniToastWin = null;
+          miniToast.classList.remove('is-visible');
+        }, 1700);
+      } catch (_) {
+        this.miniToastWin = window;
+        this.miniToastTimer = window.setTimeout(() => {
+          this.miniToastTimer = 0;
+          this.miniToastWin = null;
+          miniToast.classList.remove('is-visible');
+        }, 1700);
+      }
     }
 
     setReplyTarget(msg, opName) {
@@ -1036,7 +1272,7 @@
       if (this.ctxMenuEl) {
         this.ctxMenuEl.remove();
         this.ctxMenuEl = null;
-        this.refreshOpacityState(420);
+        if (this.state.open) this.refreshOpacityState(420);
       }
       if (this.ctxTargetRow) {
         this.ctxTargetRow.classList.remove('is-context-target');
@@ -1111,7 +1347,8 @@
         menu.appendChild(btn);
       }
 
-      doc.body.appendChild(menu);
+      const menuHost = this.pipWin ? doc.body : (this.getMountContainer() || doc.body);
+      menuHost.appendChild(menu);
 
       const mr = menu.getBoundingClientRect();
       const vw = hostWin.innerWidth;
@@ -1143,17 +1380,44 @@
     requestExtensionCssText() {
       return new Promise((resolve) => {
         let settled = false;
+        let timer = 0;
+        const nonce = `dycss_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        const prefix = `${nonce}\n`;
+        const cleanupNonceAttr = () => {
+          try {
+            if (document.documentElement?.dataset?.dyCssNonce === nonce) {
+              delete document.documentElement.dataset.dyCssNonce;
+            }
+          } catch (_) {}
+        };
         const finish = (css) => {
           if (settled) return;
           settled = true;
           window.removeEventListener('dy-im-anchor:css-ready', onReady);
           clearTimeout(timer);
+          cleanupNonceAttr();
           resolve(css || '');
         };
-        const onReady = (e) => finish(typeof e.detail === 'string' ? e.detail : '');
-        const timer = setTimeout(() => finish(''), 350);
-        window.addEventListener('dy-im-anchor:css-ready', onReady, { once: true });
-        window.dispatchEvent(new CustomEvent('dy-im-anchor:need-css'));
+        const onReady = (e) => {
+          const raw = typeof e?.detail === 'string' ? e.detail : '';
+          if (!raw.startsWith(prefix)) return;
+          const css = raw.slice(prefix.length);
+          if (
+            !css.includes('/* Douyin IM Anchor - Scoped Styles */') ||
+            !css.includes('.dy-im-float-win')
+          ) {
+            return;
+          }
+          finish(css);
+        };
+        try {
+          if (document.documentElement) {
+            document.documentElement.dataset.dyCssNonce = nonce;
+          }
+        } catch (_) {}
+        timer = setTimeout(() => finish(''), 450);
+        window.addEventListener('dy-im-anchor:css-ready', onReady);
+        window.dispatchEvent(new CustomEvent('dy-im-anchor:need-css', { detail: nonce }));
       });
     }
 
@@ -1202,6 +1466,7 @@
         }, true);
 
         pip.document.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === 'Escape' && this.ctxMenuEl) {
             this.closeContextMenu();
           }
@@ -1224,15 +1489,17 @@
         pip.addEventListener('pagehide', () => {
           this.closeContextMenu();
           // Timers/rAF queued on the PiP window die with it
-          if (this.moPollWin === pip) this.cancelMutationPoll();
+          this.clearHostTimers(pip);
           this.specularRaf = 0;
           this.pipWin = null;
           this.el.win.classList.remove('is-pip');
-          document.body.appendChild(this.el.win);
+          (this.getMountContainer() || document.body).appendChild(this.el.win);
           this.applyGeometry();
           this.applyVisibility();
-          this.refreshOpacityState(420);
-          this.raf(() => this.scrollBodyToBottom(false));
+          if (this.state.open) {
+            this.refreshOpacityState(420);
+            this.raf(() => this.scrollBodyToBottom(false));
+          }
           this.reschedulePoll();
         });
       } catch (_) {
@@ -1243,7 +1510,7 @@
     }
 
     // Updates are driven by a MutationObserver on the IM list (bound in pollOnce) plus a slow
-    // fallback poll; while in PiP with the main tab hidden a steady POLL_MS poll keeps PiP live.
+    // fallback poll; while in PiP with the main tab hidden a steady POLL_MS poll on pipWin keeps PiP live.
     startPollingIfOpen() {
       this.stopPolling();
       if (!this.state.open) return;
@@ -1251,25 +1518,56 @@
       this.reschedulePoll();
     }
 
-    reschedulePoll() {
-      if (!this.state.open) return;
-      const ms = (this.pipWin && document.hidden) ? POLL_MS : FALLBACK_POLL_MS;
-      if (this.pollTimer && this.pollTimerMs === ms) return;
-      if (this.pollTimer) clearInterval(this.pollTimer);
-      this.pollTimerMs = ms;
-      this.pollTimer = setInterval(() => {
-        // Skip background work when tab is hidden unless desktop PiP window is active
-        if (document.hidden && !this.pipWin) return;
-        this.pollOnce(false, false);
-      }, ms);
-    }
-
-    stopPolling() {
+    clearPollInterval() {
       if (this.pollTimer) {
-        clearInterval(this.pollTimer);
+        try {
+          (this.pollTimerWin || window).clearInterval(this.pollTimer);
+        } catch (_) {}
         this.pollTimer = 0;
       }
       this.pollTimerMs = 0;
+      this.pollTimerWin = null;
+    }
+
+    reschedulePoll() {
+      if (!this.state.open) {
+        this.clearPollInterval();
+        return;
+      }
+      // True 0Hz background when tab is hidden and Document PiP is not active
+      if (document.hidden && !this.pipWin) {
+        this.clearPollInterval();
+        this.cancelMutationPoll();
+        return;
+      }
+      const hostWin = this.getHostWin();
+      const ms = (this.pipWin && document.hidden) ? POLL_MS : FALLBACK_POLL_MS;
+      if (this.pollTimer && this.pollTimerMs === ms && this.pollTimerWin === hostWin) return;
+      this.clearPollInterval();
+      this.pollTimerMs = ms;
+      this.pollTimerWin = hostWin;
+      try {
+        this.pollTimer = hostWin.setInterval(() => {
+          if (document.hidden && !this.pipWin) {
+            this.clearPollInterval();
+            return;
+          }
+          this.pollOnce(false, false);
+        }, ms);
+      } catch (_) {
+        this.pollTimerWin = window;
+        this.pollTimer = window.setInterval(() => {
+          if (document.hidden && !this.pipWin) {
+            this.clearPollInterval();
+            return;
+          }
+          this.pollOnce(false, false);
+        }, ms);
+      }
+    }
+
+    stopPolling() {
+      this.clearPollInterval();
       this.cancelMutationPoll();
       this.unbindListObserver();
     }
@@ -1401,14 +1699,18 @@
         return;
       }
 
-      // Zero-allocation fast path: includes recall count across visible tail so recalling any recent message updates immediately
+      // Fast path: tracks recalled clientIds across visible tail so sliding-window recalls always refresh
       const lastRaw = rows[rows.length - 1];
-      let fastRecallCount = 0;
+      let fastRecalledSig = '';
       const tailScanStart = Math.max(0, rows.length - MAX_RENDER_MESSAGES - 20);
       for (let i = tailScanStart; i < rows.length; i++) {
-        if (rows[i]?.message?.isRecalled) fastRecallCount++;
+        const msg = rows[i]?.message;
+        if (msg?.isRecalled) {
+          const rid = msg.clientId || msg.serverId || String(i);
+          fastRecalledSig = fastRecalledSig ? `${fastRecalledSig},${rid}` : String(rid);
+        }
       }
-      const fastKey = `${convId}|${rows.length}|${syProps.version || ''}|${lastRaw?.clientId || ''}|${fastRecallCount}`;
+      const fastKey = `${convId}|${rows.length}|${syProps.version || ''}|${lastRaw?.clientId || ''}|${fastRecalledSig}`;
       if (!forceScroll && fastKey === this.lastFastKey) return;
       this.lastFastKey = fastKey;
 
@@ -1427,11 +1729,15 @@
 
       const lastMsg = tail[tail.length - 1]?.message;
       const tailKey = lastMsg ? `${lastMsg.clientId || ''}:${lastMsg.serverId || ''}:${lastMsg.isRecalled ? 1 : 0}` : '';
-      let recalledCount = 0;
+      const recalledIds = [];
       for (let i = 0; i < tail.length; i++) {
-        if (tail[i].message?.isRecalled) recalledCount++;
+        const msg = tail[i].message;
+        if (msg?.isRecalled) {
+          recalledIds.push(msg.clientId || msg.serverId || String(i));
+        }
       }
-      const sig = `${convId}|${rows.length}|${tailKey}|${recalledCount}`;
+      const recalledSig = recalledIds.join(',');
+      const sig = `${convId}|${rows.length}|${tailKey}|${recalledSig}`;
       if (!forceScroll && sig === this.lastSignature) return;
 
       const isSameConv = convId === this.lastConvId;
@@ -1442,7 +1748,7 @@
         isSameConv &&
         !isInitialCascade &&
         this.renderedIds.length > 0 &&
-        recalledCount === this.lastRecalledCount
+        recalledSig === this.lastRecalledSig
       ) {
         const prevLastId = this.renderedIds[this.renderedIds.length - 1];
         const matchIdx = tail.findIndex((r) => r.message?.clientId === prevLastId);
@@ -1470,7 +1776,7 @@
 
       this.lastSignature = sig;
       this.lastConvId = convId;
-      this.lastRecalledCount = recalledCount;
+      this.lastRecalledSig = recalledSig;
 
       if (!isSameConv) {
         this.unreadCount = 0;
@@ -1536,7 +1842,7 @@
       this.applyConvHeader(list, convId);
       this.lastConvId = convId;
       this.lastSignature = '';
-      this.lastRecalledCount = 0;
+      this.lastRecalledSig = '';
       this.lastRenderedTs = 0;
       this.renderedIds = [];
       if (!isSameConv) {
@@ -1547,6 +1853,22 @@
       }
       this.el.body.innerHTML = '<div class="dy-im-float-empty">还没有聊天记录，<br>可以在下方输入框发送第一条消息。</div>';
       this.updateBadges();
+    }
+
+    resolveLiveMessage(fallbackMsg) {
+      const cid = fallbackMsg?.clientId;
+      if (!cid) return fallbackMsg;
+      try {
+        const list = API.getPrimaryList();
+        const rows = list ? API.getInternals(list)?.syProps?.rows : null;
+        if (Array.isArray(rows)) {
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const msg = rows[i]?.message;
+            if (msg && msg.clientId === cid) return msg;
+          }
+        }
+      } catch (_) {}
+      return fallbackMsg;
     }
 
     buildMessageRowNode(m, op, doc, animClass, staggerIdx) {
@@ -1570,7 +1892,7 @@
       }
 
       rowEl.addEventListener('contextmenu', (e) => {
-        this.openContextMenu(e, m, op.name, rowEl);
+        this.openContextMenu(e, this.resolveLiveMessage(m), op.name, rowEl);
       });
 
       if (!m.isFromMe && op.avatar) {
@@ -1595,7 +1917,7 @@
       replyAct.appendChild(createSvg('reply', 12, doc));
       replyAct.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.setReplyTarget(m, op.name);
+        this.setReplyTarget(this.resolveLiveMessage(m), op.name);
       });
       rowActs.appendChild(replyAct);
 
@@ -1607,7 +1929,7 @@
         locAct.appendChild(createSvg('locate', 12, doc));
         locAct.addEventListener('click', (e) => {
           e.stopPropagation();
-          this.locateInMain(m);
+          this.locateInMain(this.resolveLiveMessage(m));
         });
         rowActs.appendChild(locAct);
       }
@@ -1779,11 +2101,12 @@
     }
 
     locateInMain(m) {
+      const live = this.resolveLiveMessage(m) || m;
       const ctrl = API.getController();
-      if (ctrl && m?.clientId) {
+      if (ctrl && live?.clientId) {
         ctrl.restoreAnchor({
-          clientId: m.clientId,
-          serverId: m.serverId ? String(m.serverId) : null,
+          clientId: live.clientId,
+          serverId: live.serverId ? String(live.serverId) : null,
           viewportOffsetTop: 180,
           distFromBottom: 0,
         });
@@ -1795,15 +2118,23 @@
       const text = input.value.trim();
       if (!text || this.sending) return;
 
-      const { editorObj, sendBtn: nativeSendBtn, getReferencedMsg, setReferencedMsg } = findChatInputControls();
+      const list = API.getPrimaryList();
+      const { editorObj, sendBtn: nativeSendBtn, getReferencedMsg, setReferencedMsg } = findChatInputControls(list);
       if (!editorObj || !nativeSendBtn) {
         this.showMiniToast('请先在右侧打开好友聊天框');
         return;
       }
 
+      // Fail-Closed guard: NEVER allow an unready/empty liveConvId to bypass cross-friend checks
+      const liveConvId = this.getLiveConvId();
+      if ((this.draftConvId || (this.lastConvId && this.lastConvId !== 'default')) && !liveConvId) {
+        this.pollOnce(false, false);
+        this.showMiniToast('正在同步当前好友会话，请确认后再发');
+        return;
+      }
+
       // Guard: a draft typed while chatting with friend A must not silently go to friend B.
       // Re-arm to the current chat so a second send is a deliberate choice (text is kept).
-      const liveConvId = this.getLiveConvId();
       if (this.draftConvId && liveConvId && liveConvId !== this.draftConvId) {
         this.draftConvId = liveConvId;
         this.pollOnce(true, false);
@@ -1817,19 +2148,44 @@
         return;
       }
 
+      const prevRef = getReferencedMsg();
+      const targetReply = this.replyTarget ? this.resolveLiveMessage(this.replyTarget) : null;
+      // Fail-Closed quote-reply guard: NEVER silently send unquoted or mis-quoted when hook is missing
+      if ((targetReply || prevRef) && typeof setReferencedMsg !== 'function') {
+        this.showMiniToast('当前页面版本暂不支持悬浮窗直接引用，请点「定位」后在主窗回复');
+        return;
+      }
+
       this.sending = true;
       syncInputUi();
 
       sendBtn.classList.remove('is-launching');
       void sendBtn.offsetWidth;
       sendBtn.classList.add('is-launching');
-      setTimeout(() => sendBtn.classList.remove('is-launching'), 400);
+      if (this.sendAnimTimer) {
+        try {
+          (this.sendAnimWin || window).clearTimeout(this.sendAnimTimer);
+        } catch (_) {}
+      }
+      const animHostWin = this.getHostWin();
+      this.sendAnimWin = animHostWin;
+      try {
+        this.sendAnimTimer = animHostWin.setTimeout(() => {
+          this.sendAnimTimer = 0;
+          this.sendAnimWin = null;
+          sendBtn.classList.remove('is-launching');
+        }, 400);
+      } catch (_) {
+        this.sendAnimWin = window;
+        this.sendAnimTimer = window.setTimeout(() => {
+          this.sendAnimTimer = 0;
+          this.sendAnimWin = null;
+          sendBtn.classList.remove('is-launching');
+        }, 400);
+      }
 
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       const rawPrev = editorObj.getText() || '';
       const prevDraft = rawPrev.replace(/\n$/, '');
-      const prevRef = getReferencedMsg();
-      const targetReply = this.replyTarget;
 
       try {
         if (typeof setReferencedMsg === 'function') {
@@ -1841,7 +2197,7 @@
           }
         }
         editorObj.setText(text);
-        await wait(75);
+        await this.hostWait(75);
         nativeSendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
 
         input.value = '';
@@ -1849,7 +2205,7 @@
         this.clearReplyTarget();
         syncInputUi();
 
-        await wait(160);
+        await this.hostWait(160);
         if (prevDraft) {
           editorObj.setText(prevDraft);
         }
@@ -1859,11 +2215,33 @@
 
         this.userScrolledUp = false;
         this.pollOnce(true, false);
-        setTimeout(() => this.pollOnce(true, false), 260);
+        if (this.postSendRefreshTimer) {
+          try {
+            (this.postSendRefreshWin || window).clearTimeout(this.postSendRefreshTimer);
+          } catch (_) {}
+        }
+        const refreshHostWin = this.getHostWin();
+        this.postSendRefreshWin = refreshHostWin;
+        try {
+          this.postSendRefreshTimer = refreshHostWin.setTimeout(() => {
+            this.postSendRefreshTimer = 0;
+            this.postSendRefreshWin = null;
+            this.pollOnce(true, false);
+          }, 260);
+        } catch (_) {
+          this.postSendRefreshWin = window;
+          this.postSendRefreshTimer = window.setTimeout(() => {
+            this.postSendRefreshTimer = 0;
+            this.postSendRefreshWin = null;
+            this.pollOnce(true, false);
+          }, 260);
+        }
       } finally {
         this.sending = false;
         syncInputUi();
-        input.focus();
+        try {
+          input.focus();
+        } catch (_) {}
       }
     }
   }

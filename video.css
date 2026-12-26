@@ -1,4 +1,4 @@
-/* Douyin Chat Companion v2.2 - Shared Video, Floating Pills, HUD, Settings & Clean UI Styles */
+/* Douyin Chat Companion v2.3 - Shared Video, Floating Pills, HUD, Settings & Clean UI Styles */
 
 :root {
   --dy-cc-bg: rgba(18, 20, 30, 0.94);
@@ -422,6 +422,37 @@
   animation: dy-cc-pill-reveal 0.26s var(--dy-spring) both;
 }
 
+/* Compact narrow-stage bottom dock (<= 2 rows on < 560px stages; zero :has()) */
+.dy-cc-dock.is-placement-bottom.is-compact-dock {
+  gap: 4px;
+}
+
+.dy-cc-dock.is-placement-bottom.is-compact-dock .dy-cc-dock-slot {
+  gap: 4px;
+}
+
+.dy-cc-dock.is-placement-bottom.is-compact-dock .dy-cc-dock-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  gap: 3px;
+}
+
+.dy-cc-dock.is-placement-bottom.is-compact-dock .dy-cc-dock-btn.is-icon-only {
+  width: 24px;
+  padding: 0;
+}
+
+.dy-cc-dock.is-placement-bottom.is-compact-dock .dy-cc-dock-btn.has-icon:not(.is-collapsed-pill):not([data-dock-id="quick-speed"]) {
+  width: 26px;
+  padding: 0;
+}
+
+.dy-cc-dock.is-placement-bottom.is-compact-dock .dy-cc-dock-btn.has-icon:not(.is-collapsed-pill):not([data-dock-id="quick-speed"]) .dy-cc-dock-label {
+  display: none;
+}
+
 /* Shared Dock Button Base (used in top bar & extended in bottom pill mode) */
 .dy-cc-dock-btn {
   appearance: none;
@@ -734,6 +765,7 @@
   width: 248px;
   max-height: 340px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
   border-radius: 14px;
   background: var(--dy-cc-bg);
@@ -870,11 +902,12 @@
 
 .dy-cc-comment-forward-btn {
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(254, 44, 85, 0.30);
+  background: rgba(254, 44, 85, 0.10);
+  color: #fe2c55;
   font-family: var(--dy-cc-font);
   font-size: 11px;
+  font-weight: 500;
   line-height: 1.2;
   padding: 2px 7px;
   margin-left: 6px;
@@ -888,9 +921,9 @@
 }
 
 .dy-cc-comment-forward-btn:hover {
-  background: rgba(254, 44, 85, 0.24);
-  border-color: rgba(254, 44, 85, 0.5);
-  color: #ffffff;
+  background: rgba(254, 44, 85, 0.20);
+  border-color: rgba(254, 44, 85, 0.55);
+  color: #fe2c55;
 }
 
 .dy-cc-inline-actions {
@@ -1111,6 +1144,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 12px 14px 16px;
   display: flex;
   flex-direction: column;
