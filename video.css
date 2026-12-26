@@ -1,4 +1,4 @@
-/* Douyin Chat Companion v2.0 - Shared Video, HUD, Settings & Clean UI Styles */
+/* Douyin Chat Companion v2.1 - Shared Video, Floating Pills, HUD, Settings & Clean UI Styles */
 
 :root {
   --dy-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
@@ -218,7 +218,7 @@
 }
 
 /* =========================================================
-   Shared Video Companion Dock
+   Shared Video Companion Dock (Bottom-Right Pills / Top Bar)
    ========================================================= */
 
 .dy-cc-dock {
@@ -231,10 +231,10 @@
   border-radius: 999px;
   background: rgba(18, 20, 30, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(14px) saturate(1.2);
-  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
-  opacity: 0.42;
+  opacity: 0.58;
   transition: opacity 0.22s var(--dy-expo), background 0.2s ease, border-color 0.2s ease, transform 0.22s var(--dy-spring);
   user-select: none;
   font-family: var(--dy-cc-font);
@@ -248,26 +248,181 @@
   border-color: rgba(255, 255, 255, 0.22);
 }
 
-.dy-cc-dock.is-hidden {
+.dy-cc-dock.is-hidden,
+.dy-cc-dock.is-empty {
   display: none !important;
 }
 
 .dy-cc-dock.is-compact-only {
   padding: 3px;
-  opacity: 0.32;
+  opacity: 0.44;
 }
 
-.dy-cc-dock.is-compact-only:hover {
-  opacity: 0.96;
+.dy-cc-dock.is-compact-only:hover,
+.dy-cc-dock.is-compact-only:focus-within {
+  opacity: 1;
 }
 
+/* Clear-screen politeness: gently dim when Douyin 清屏 is active */
+.dy-cc-dock.is-clear-screen {
+  opacity: 0.18;
+}
+
+.dy-cc-dock.is-clear-screen:hover,
+.dy-cc-dock.is-clear-screen:focus-within {
+  opacity: 1;
+}
+
+/* Collapsed state: hide all pills except the sleek 「伴侣」 toggle pill */
+.dy-cc-dock.is-collapsed > :not([data-dock-id="dock-collapse"]) {
+  display: none !important;
+}
+
+.dy-cc-dock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dy-cc-accent);
+  box-shadow: 0 0 8px rgba(254, 44, 85, 0.85);
+  flex-shrink: 0;
+}
+
+/* Top chat-interaction horizontal bar */
+.dy-cc-dock.is-placement-top {
+  flex-wrap: wrap;
+  justify-content: center;
+  border-radius: 20px;
+}
+
+/* Bottom-right individual floating glassmorphic pills mode */
+.dy-cc-dock.is-placement-bottom {
+  flex-wrap: wrap-reverse;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  opacity: 0.58;
+  pointer-events: none;
+  transition: opacity 0.24s var(--dy-expo) 0.1s;
+}
+
+.dy-cc-dock.is-placement-bottom:hover,
+.dy-cc-dock.is-placement-bottom:focus-within {
+  opacity: 1;
+  background: transparent;
+  border-color: transparent;
+  transition: opacity 0.16s var(--dy-expo) 0s;
+}
+
+.dy-cc-dock.is-placement-bottom.is-collapsed {
+  opacity: 0.52;
+}
+
+.dy-cc-dock.is-placement-bottom.is-collapsed:hover,
+.dy-cc-dock.is-placement-bottom.is-collapsed:focus-within {
+  opacity: 1;
+}
+
+.dy-cc-dock.is-placement-bottom.is-clear-screen {
+  opacity: 0.18;
+}
+
+.dy-cc-dock.is-placement-bottom.is-clear-screen:hover,
+.dy-cc-dock.is-placement-bottom.is-clear-screen:focus-within {
+  opacity: 1;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-sep {
+  display: none;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(16, 18, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 5px;
+  pointer-events: auto;
+  transition:
+    background 0.18s var(--dy-expo),
+    border-color 0.18s var(--dy-expo),
+    color 0.18s var(--dy-expo),
+    box-shadow 0.18s var(--dy-expo),
+    transform 0.22s var(--dy-spring);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-icon-only {
+  width: 28px;
+  padding: 0;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn:hover {
+  background: rgba(24, 27, 42, 0.9);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  transform: translateY(-1px);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn:active {
+  transform: translateY(0) scale(0.95);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-collapsed-pill {
+  padding: 0 10px 0 9px;
+  gap: 5px;
+}
+
+/* Smooth spring reveal when expanding from collapsed pill */
+@keyframes dy-cc-pill-reveal {
+  from {
+    opacity: 0;
+    transform: translateX(6px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.dy-cc-dock.is-placement-bottom.is-expanding .dy-cc-dock-btn,
+.dy-cc-dock.is-placement-bottom.is-expanding .dy-cc-queue-bar > * {
+  animation: dy-cc-pill-reveal 0.26s var(--dy-spring) both;
+}
+
+/* Shared Dock Button Base (used in top bar & extended in bottom pill mode) */
 .dy-cc-dock-btn {
   appearance: none;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: rgba(255, 255, 255, 0.84);
+  color: rgba(255, 255, 255, 0.86);
   font-family: var(--dy-cc-font);
   font-size: 11.5px;
+  font-weight: 500;
   line-height: 1;
   height: 26px;
   padding: 0 8px;
@@ -278,7 +433,8 @@
   justify-content: center;
   gap: 4px;
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease, transform 0.18s var(--dy-spring);
+  box-sizing: border-box;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.18s var(--dy-spring);
 }
 
 .dy-cc-dock-btn.is-icon-only {
@@ -295,20 +451,86 @@
   transform: scale(0.93);
 }
 
-.dy-cc-dock-btn.is-on {
-  background: rgba(254, 44, 85, 0.24);
-  color: #ff8ca1;
+/* Active accent tones: default / red (Douyin pink-red) */
+.dy-cc-dock .dy-cc-dock-btn.is-on,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on,
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="red"],
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="red"] {
+  background: rgba(254, 44, 85, 0.26);
+  border-color: rgba(254, 44, 85, 0.56);
+  color: #ff99ac;
+  box-shadow: 0 4px 16px rgba(254, 44, 85, 0.24), inset 0 1px 0 rgba(255, 186, 200, 0.22);
 }
 
-.dy-cc-dock-btn.is-on:hover {
-  background: rgba(254, 44, 85, 0.36);
+.dy-cc-dock .dy-cc-dock-btn.is-on:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on:hover,
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="red"]:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="red"]:hover {
+  background: rgba(254, 44, 85, 0.38);
+  border-color: rgba(254, 44, 85, 0.76);
   color: #ffffff;
+  box-shadow: 0 6px 20px rgba(254, 44, 85, 0.32), inset 0 1px 0 rgba(255, 200, 212, 0.26);
+}
+
+/* Active accent: green (emerald) */
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="green"],
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="green"] {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: rgba(52, 211, 153, 0.56);
+  color: #7ef4c5;
+  box-shadow: 0 4px 16px rgba(16, 185, 129, 0.24), inset 0 1px 0 rgba(167, 243, 208, 0.22);
+}
+
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="green"]:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="green"]:hover {
+  background: rgba(16, 185, 129, 0.36);
+  border-color: rgba(52, 211, 153, 0.76);
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(16, 185, 129, 0.32), inset 0 1px 0 rgba(167, 243, 208, 0.28);
+}
+
+/* Active accent: blue (sky / cyan) */
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="blue"],
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="blue"] {
+  background: rgba(37, 168, 255, 0.24);
+  border-color: rgba(56, 189, 248, 0.56);
+  color: #8fd9ff;
+  box-shadow: 0 4px 16px rgba(56, 189, 248, 0.24), inset 0 1px 0 rgba(186, 230, 253, 0.22);
+}
+
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="blue"]:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="blue"]:hover {
+  background: rgba(37, 168, 255, 0.36);
+  border-color: rgba(56, 189, 248, 0.76);
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(56, 189, 248, 0.32), inset 0 1px 0 rgba(186, 230, 253, 0.28);
+}
+
+/* Active accent: amber (warm gold) */
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="amber"],
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="amber"] {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.56);
+  color: #ffd875;
+  box-shadow: 0 4px 16px rgba(245, 158, 11, 0.24), inset 0 1px 0 rgba(254, 243, 199, 0.22);
+}
+
+.dy-cc-dock .dy-cc-dock-btn.is-on[data-accent="amber"]:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-btn.is-on[data-accent="amber"]:hover {
+  background: rgba(245, 158, 11, 0.36);
+  border-color: rgba(251, 191, 36, 0.76);
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(245, 158, 11, 0.32), inset 0 1px 0 rgba(254, 243, 199, 0.28);
 }
 
 .dy-cc-dock-btn svg {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
+}
+
+.dy-cc-dock-label {
+  font-variant-numeric: tabular-nums;
 }
 
 .dy-cc-dock-badge {
@@ -413,6 +635,107 @@
   color: rgba(255, 255, 255, 0.72);
   font-variant-numeric: tabular-nums;
   padding: 0 4px;
+}
+
+/* Bottom individual-pill styling for friend-queue controls */
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  pointer-events: none;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn,
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-counter-btn,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-slot > .dy-cc-queue-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(16, 18, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 4px;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition:
+    background 0.18s var(--dy-expo),
+    border-color 0.18s var(--dy-expo),
+    color 0.18s var(--dy-expo),
+    box-shadow 0.18s var(--dy-expo),
+    transform 0.22s var(--dy-spring);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn:hover:not(:disabled),
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-counter-btn:hover,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-slot > .dy-cc-queue-btn:hover:not(:disabled) {
+  background: rgba(24, 27, 42, 0.9);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  transform: translateY(-1px);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn:active:not(:disabled),
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-counter-btn:active {
+  transform: translateY(0) scale(0.95);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn.is-dir {
+  min-width: 28px;
+  padding: 0 7px;
+  justify-content: center;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn.is-on,
+.dy-cc-dock.is-placement-bottom .dy-cc-dock-slot > .dy-cc-queue-btn.is-on {
+  background: rgba(254, 44, 85, 0.24);
+  border-color: rgba(254, 44, 85, 0.54);
+  color: #ff99ac;
+  box-shadow: 0 4px 16px rgba(254, 44, 85, 0.22), inset 0 1px 0 rgba(255, 186, 200, 0.2);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > .dy-cc-queue-btn.is-on:hover:not(:disabled) {
+  background: rgba(254, 44, 85, 0.36);
+  border-color: rgba(254, 44, 85, 0.72);
+  color: #ffffff;
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > div {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(16, 18, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: background 0.18s var(--dy-expo), border-color 0.18s var(--dy-expo), transform 0.22s var(--dy-spring);
+}
+
+.dy-cc-dock.is-placement-bottom .dy-cc-queue-bar > div:hover {
+  background: rgba(24, 27, 42, 0.9);
+  border-color: rgba(255, 255, 255, 0.26);
+  transform: translateY(-1px);
 }
 
 /* Feature 5: Quick forward popover */
@@ -1077,6 +1400,8 @@ html.dy-cc-clean-sidebar [data-e2e="douyin-navigation"] li:has(> a[href*="/micro
   .dy-cc-hud-toast,
   .dy-cc-corner-hud,
   .dy-cc-dock,
+  .dy-cc-dock-btn,
+  .dy-cc-queue-btn,
   .dy-cc-settings-backdrop,
   .dy-cc-settings-drawer,
   .dy-cc-switch-track::after {

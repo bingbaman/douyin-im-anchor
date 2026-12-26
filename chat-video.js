@@ -42,26 +42,147 @@
   padding: 2px 5px;
   font-size: 9.5px;
 }
-.dy-cc-queue-btn.is-on {
-  background: rgba(254, 44, 85, 0.26);
-  color: #ff9eb0;
+.dy-cc-queue-bar.dy-cc-queue-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  pointer-events: none;
 }
-.dy-cc-queue-btn.is-on:hover:not(:disabled) {
+.dy-cc-queue-bar.dy-cc-queue-pills.is-dock-top {
+  gap: 4px;
+  pointer-events: auto;
+}
+.dy-cc-queue-nav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 28px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: rgba(16, 18, 28, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.2s var(--dy-spring, cubic-bezier(0.22, 1.18, 0.36, 1));
+}
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-nav-pill {
+  height: 26px;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.dy-cc-queue-nav-pill:hover {
+  background: rgba(24, 27, 40, 0.88);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-nav-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.dy-cc-queue-nav-pill .dy-cc-queue-btn {
+  height: 22px;
+  padding: 0 6px;
+  gap: 2px;
+  border-radius: 999px;
+  white-space: nowrap;
+  justify-content: center;
+}
+.dy-cc-queue-nav-pill .dy-cc-queue-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.dy-cc-queue-pill {
+  height: 28px;
+  padding: 0 9px;
+  gap: 4px;
+  border-radius: 999px;
+  background: rgba(16, 18, 28, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.2s var(--dy-spring, cubic-bezier(0.22, 1.18, 0.36, 1));
+}
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill {
+  height: 26px;
+  padding: 0 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.dy-cc-queue-pill.is-dir {
+  padding: 0 8px;
+  justify-content: center;
+  white-space: nowrap;
+}
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill.is-dir {
+  padding: 0 8px;
+}
+.dy-cc-queue-pill:hover:not(:disabled) {
+  background: rgba(24, 27, 40, 0.9);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  transform: none;
+}
+.dy-cc-queue-pill:active:not(:disabled),
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.dy-cc-queue-btn.is-on,
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-btn.is-on {
+  background: rgba(254, 44, 85, 0.26);
+  border-color: rgba(254, 44, 85, 0.56);
+  color: #ff99ac;
+  box-shadow: 0 4px 14px rgba(254, 44, 85, 0.22);
+}
+.dy-cc-queue-btn.is-on:hover:not(:disabled),
+.dy-cc-queue-bar.is-dock-top .dy-cc-queue-btn.is-on:hover:not(:disabled) {
   background: rgba(254, 44, 85, 0.4);
+  border-color: rgba(254, 44, 85, 0.74);
   color: #ffffff;
 }
 .dy-cc-queue-counter-btn {
   appearance: none;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.8);
+  color: rgba(255, 255, 255, 0.88);
   font-family: var(--dy-cc-font, sans-serif);
   font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  padding: 2px 6px;
+  height: 22px;
+  padding: 0 5px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: background 0.14s ease, color 0.14s ease;
 }
 .dy-cc-queue-counter-btn:hover {
@@ -1522,11 +1643,66 @@
     return playQueueItem(target);
   }
 
-  // Queue Bar DOM (mounted into v2.dock slot 'friend-queue')
+  function getTopDockElement() {
+    try {
+      const byZone = v2.dock?.getElement?.('top');
+      if (byZone && byZone.isConnected) return byZone;
+    } catch (_) {}
+    const byId = document.getElementById('dy-cc-dock-top');
+    if (byId && byId.isConnected) return byId;
+    try {
+      const btn = document.querySelector('.dy-cc-dock [data-dock-id="chat-quick-forward"]');
+      if (btn) {
+        const host = btn.closest('.dy-cc-dock');
+        if (host && host.isConnected) return host;
+      }
+      const fallback = v2.dock?.getElement?.();
+      if (fallback && fallback.isConnected) return fallback;
+    } catch (_) {}
+    return null;
+  }
+
+  function findQuickForwardDockButton() {
+    const topDock = getTopDockElement();
+    const inTop = topDock?.querySelector?.('[data-dock-id="chat-quick-forward"]');
+    if (inTop && inTop.isConnected) return inTop;
+    return document.querySelector('.dy-cc-dock [data-dock-id="chat-quick-forward"]') || null;
+  }
+
+  function getForwardDockPlacement() {
+    try {
+      if (typeof v2.dock?.getPlacement === 'function') {
+        const res = v2.dock.getPlacement('chat-quick-forward');
+        if (res === 'top' || res === 'bottom') return res;
+      }
+      const topDock = getTopDockElement();
+      if (topDock && topDock.isConnected) {
+        const r = topDock.getBoundingClientRect();
+        if (r.height > 0) {
+          return r.top + r.height * 0.5 >= (window.innerHeight || 720) * 0.5 ? 'bottom' : 'top';
+        }
+      }
+    } catch (_) {}
+    return 'top';
+  }
+
+  function createSafeIcon(name, size = 12) {
+    try {
+      if (typeof v2.createIcon === 'function') {
+        return v2.createIcon(name, size);
+      }
+    } catch (_) {}
+    const span = document.createElement('span');
+    span.textContent = name === 'prev' ? '◀' : name === 'next' ? '▶' : '';
+    return span;
+  }
+
+  // Queue Bar DOM (mounted into v2.dock top-bar slot 'friend-queue')
   let queueUi = null;
   let queueSlotMounted = false;
   const queueRenderCache = {
     counterText: '',
+    counterTitle: '',
     counterWatched: null,
     prevDisabled: null,
     nextDisabled: null,
@@ -1538,13 +1714,17 @@
     if (queueUi) return queueUi;
 
     const bar = document.createElement('div');
-    bar.className = 'dy-cc-queue-bar';
+    bar.className = 'dy-cc-queue-bar dy-cc-queue-pills is-dock-top';
+
+    const navPill = document.createElement('div');
+    navPill.className = 'dy-cc-queue-nav-pill';
 
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
     prevBtn.className = 'dy-cc-queue-btn';
     prevBtn.title = '上一条好友视频 (Alt+↑)';
-    prevBtn.append(v2.createIcon('prev', 12), document.createTextNode('上一条'));
+    prevBtn.setAttribute('aria-label', '上一条好友视频');
+    prevBtn.append(createSafeIcon('prev', 12), document.createTextNode('上一条'));
     prevBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       playPrev();
@@ -1591,15 +1771,19 @@
     nextBtn.type = 'button';
     nextBtn.className = 'dy-cc-queue-btn';
     nextBtn.title = '下一条好友视频 (Alt+↓)';
-    nextBtn.append(document.createTextNode('下一条'), v2.createIcon('next', 12));
+    nextBtn.setAttribute('aria-label', '下一条好友视频');
+    nextBtn.append(document.createTextNode('下一条'), createSafeIcon('next', 12));
     nextBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       playNext();
     });
 
+    navPill.append(prevBtn, counterBtn, nextBtn);
+
     const autoBtn = document.createElement('button');
     autoBtn.type = 'button';
-    autoBtn.className = 'dy-cc-queue-btn';
+    autoBtn.className = 'dy-cc-queue-btn dy-cc-queue-pill';
+    autoBtn.append(createSafeIcon('skip', 12), document.createTextNode('连播'));
     autoBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const nextVal = !v2.getPref('friendQueueAutoNext');
@@ -1610,7 +1794,7 @@
 
     const dirBtn = document.createElement('button');
     dirBtn.type = 'button';
-    dirBtn.className = 'dy-cc-queue-btn';
+    dirBtn.className = 'dy-cc-queue-btn dy-cc-queue-pill is-dir';
     dirBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const cur = v2.getPref('friendQueueDirection') === 'down' ? 'down' : 'up';
@@ -1622,8 +1806,8 @@
       );
     });
 
-    bar.append(prevBtn, counterBtn, nextBtn, autoBtn, dirBtn);
-    queueUi = { bar, prevBtn, counterBtn, nextBtn, autoBtn, dirBtn };
+    bar.append(navPill, autoBtn, dirBtn);
+    queueUi = { bar, navPill, prevBtn, counterBtn, nextBtn, autoBtn, dirBtn };
     return queueUi;
   }
 
@@ -1849,25 +2033,77 @@
   function positionPopoverNear(pop, anchorEl) {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
-    const popW = pop.offsetWidth || 248;
-    const popH = Math.min(340, pop.offsetHeight || 220);
+    const popRect = pop.getBoundingClientRect();
+    const popW = Math.round(popRect.width || pop.offsetWidth || 248);
+    const popH = Math.round(Math.min(340, popRect.height || pop.offsetHeight || 220));
+    const dockPlacement = getForwardDockPlacement();
+    const isComment = forwardPopContext?.source === 'comment';
 
-    let left = Math.round((vw - popW) * 0.5);
-    let top = 74;
-
+    // Pick a visible connected anchor (fall back to top dock container if button is hidden)
+    let resolvedAnchor = null;
+    let anchorRect = null;
     if (anchorEl && anchorEl.isConnected) {
       const r = anchorEl.getBoundingClientRect();
-      left = Math.round(r.left + r.width * 0.5 - popW * 0.5);
-      top = Math.round(r.bottom + 8);
-      if (top + popH > vh - 12) {
-        top = Math.round(r.top - popH - 8);
+      if (r.width > 0 && r.height > 0) {
+        resolvedAnchor = anchorEl;
+        anchorRect = r;
+      }
+    }
+    if (!anchorRect && !isComment) {
+      const dockEl = getTopDockElement();
+      if (dockEl && dockEl.isConnected) {
+        const dr = dockEl.getBoundingClientRect();
+        if (dr.width > 0 && dr.height > 0) {
+          resolvedAnchor = dockEl;
+          anchorRect = dr;
+        }
       }
     }
 
-    left = Math.max(10, Math.min(vw - popW - 10, left));
-    top = Math.max(10, Math.min(vh - popH - 10, top));
+    let left = Math.round((vw - popW) * 0.5);
+    let top = 74;
+    let openUpward = false;
+
+    if (anchorRect) {
+      const isDockAnchor = !isComment && !!(resolvedAnchor && resolvedAnchor.closest?.('.dy-cc-dock'));
+      const anchorCenterY = anchorRect.top + anchorRect.height * 0.5;
+      const inLowerHalf = anchorCenterY >= vh * 0.5;
+      // Open downward when triggered from top bar / upper half; flip upward when near viewport bottom
+      const preferUp = isDockAnchor ? (inLowerHalf || dockPlacement === 'bottom') : inLowerHalf;
+
+      // Right-align cleanly with trigger (clamped inside viewport)
+      left = Math.round(anchorRect.right - popW);
+
+      if (preferUp) {
+        openUpward = true;
+        top = Math.round(anchorRect.top - popH - 8);
+        if (top < 10 && anchorRect.bottom + 8 + popH <= vh - 10) {
+          openUpward = false;
+          top = Math.round(anchorRect.bottom + 8);
+        }
+      } else {
+        openUpward = false;
+        top = Math.round(anchorRect.bottom + 8);
+        if (top + popH > vh - 10 && anchorRect.top - popH - 8 >= 10) {
+          openUpward = true;
+          top = Math.round(anchorRect.top - popH - 8);
+        }
+      }
+    } else if (dockPlacement === 'bottom') {
+      openUpward = true;
+      left = Math.round(vw - popW - 24);
+      top = Math.round(vh - popH - 72);
+    }
+
+    const maxLeft = Math.max(10, vw - popW - 10);
+    const maxTop = Math.max(10, vh - popH - 10);
+    left = Math.max(10, Math.min(maxLeft, left));
+    top = Math.max(10, Math.min(maxTop, top));
+
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
+    pop.style.transformOrigin = openUpward ? 'bottom right' : 'top right';
+    pop.dataset.placement = openUpward ? 'above' : 'below';
   }
 
   function renderForwardPopoverContent() {
@@ -1973,6 +2209,9 @@
     }
 
     forwardPopEl.replaceChildren(frag);
+    if (forwardPopEl.isConnected) {
+      positionPopoverNear(forwardPopEl, forwardPopContext.anchorEl);
+    }
   }
 
   function openForwardPopover(anchorEl, opts = {}) {
@@ -1993,7 +2232,7 @@
     forwardPopContext = {
       source: opts.source || 'video',
       shareEl: opts.shareEl || null,
-      anchorEl: anchorEl || v2.dock?.getElement?.()?.querySelector('[data-dock-id="chat-quick-forward"]') || null,
+      anchorEl: anchorEl || findQuickForwardDockButton() || null,
     };
 
     const pop = document.createElement('div');
@@ -2503,6 +2742,20 @@
     forwardTitle: null,
   };
 
+  function ensureForwardContextMenuBound() {
+    const topDockEl = getTopDockElement();
+    if (!topDockEl || topDockEl.dataset.dyChatVideoCtxBound) return;
+    topDockEl.dataset.dyChatVideoCtxBound = '1';
+    topDockEl.addEventListener('contextmenu', (e) => {
+      const fwdBtn = e.target instanceof Element ? e.target.closest('[data-dock-id="chat-quick-forward"]') : null;
+      if (fwdBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        openForwardPopover(fwdBtn, { source: 'video' });
+      }
+    });
+  }
+
   function registerDockControls() {
     v2.dock.registerButton({
       id: 'chat-reply-current',
@@ -2511,6 +2764,7 @@
       title: '在悬浮窗引用回复当前好友视频 (Alt+R)',
       order: 20,
       group: 'chat-actions',
+      zone: 'top',
       hidden: true,
       onClick: () => replyCurrent(),
     });
@@ -2522,6 +2776,7 @@
       title: '快转当前视频给置顶/常聊好友 (Alt+F)',
       order: 30,
       group: 'chat-actions',
+      zone: 'top',
       hidden: true,
       onClick: (e) => {
         const single = getSingleQuickPinnedFriend();
@@ -2533,27 +2788,17 @@
       },
     });
 
-    // Right-click on the quick-forward dock button always opens the friend picker
-    const dockEl = v2.dock.getElement?.();
-    if (dockEl && !dockEl.dataset.dyChatVideoCtxBound) {
-      dockEl.dataset.dyChatVideoCtxBound = '1';
-      dockEl.addEventListener('contextmenu', (e) => {
-        const fwdBtn = e.target instanceof Element ? e.target.closest('[data-dock-id="chat-quick-forward"]') : null;
-        if (fwdBtn) {
-          e.preventDefault();
-          e.stopPropagation();
-          openForwardPopover(fwdBtn, { source: 'video' });
-        }
-      });
-    }
+    // Right-click on the quick-forward top-bar button always opens the friend picker
+    ensureForwardContextMenuBound();
   }
 
   function syncDockAndQueueUi() {
+    ensureForwardContextMenuBound();
     const q = getQueue();
     const playbackCtx = getActivePlaybackContext();
     const hasVideoOrModal = !!(playbackCtx.video || playbackCtx.isModal);
 
-    // 1. Feature 2 Queue Slot
+    // 1. Feature 2 Queue Slot (Top Bar, zone: 'top')
     const showQueue =
       !!v2.getPref('friendQueueEnabled') &&
       q.total > 0 &&
@@ -2565,10 +2810,20 @@
       const unreadPart = q.unwatchedCount > 0 ? ` · 未看 ${q.unwatchedCount}` : ' · 已看完';
       const counterText = `好友视频 ${posText}${unreadPart}`;
       const curWatched = !!(q.currentItem && isWatched(q.currentItem.awemeId, q.currentItem.clientId));
+      const unreadSummary =
+        q.unwatchedCount > 0 ? `未看 ${q.unwatchedCount} 条 / 共 ${q.total} 条` : `全部 ${q.total} 条已看`;
+      const curStatus = q.currentItem
+        ? (curWatched ? '当前已看（点击取消）' : '当前未看（点击标记已看）')
+        : '点击切换当前已看';
+      const counterTitle = `好友视频 ${posText} · ${unreadSummary} · ${curStatus} · Shift+点击清空本会话已看`;
 
       if (queueRenderCache.counterText !== counterText) {
         queueRenderCache.counterText = counterText;
         ui.counterBtn.textContent = counterText;
+      }
+      if (queueRenderCache.counterTitle !== counterTitle) {
+        queueRenderCache.counterTitle = counterTitle;
+        ui.counterBtn.title = counterTitle;
       }
       if (queueRenderCache.counterWatched !== curWatched) {
         queueRenderCache.counterWatched = curWatched;
@@ -2591,36 +2846,38 @@
       if (queueRenderCache.autoOn !== autoOn) {
         queueRenderCache.autoOn = autoOn;
         ui.autoBtn.classList.toggle('is-on', autoOn);
-        ui.autoBtn.textContent = autoOn ? '连播开' : '连播关';
-        ui.autoBtn.title = autoOn ? '播完自动切下一条好友视频（点击关闭）' : '点击开启好友视频自动连播';
+        ui.autoBtn.title = autoOn
+          ? '好友视频播完自动切下一条（已开启，点击关闭）'
+          : '好友视频播完自动切下一条（点击开启）';
       }
 
       if (queueRenderCache.dir !== q.direction) {
         queueRenderCache.dir = q.direction;
         ui.dirBtn.textContent = q.direction === 'up' ? '↑从下往上' : '↓从上往下';
+        ui.dirBtn.setAttribute('aria-label', q.direction === 'up' ? '连播方向：从下往上' : '连播方向：从上往下');
         ui.dirBtn.title =
           q.direction === 'up'
-            ? '当前顺序：从下往上（新→旧），点击切换为从上往下'
-            : '当前顺序：从上往下（旧→新），点击切换为从下往上';
+            ? '队列顺序：↑ 从下往上（新→旧），点击切换为从上往下'
+            : '队列顺序：↓ 从上往下（旧→新），点击切换为从下往上';
       }
 
       if (!queueSlotMounted) {
         queueSlotMounted = true;
-        v2.dock.setSlot('friend-queue', ui.bar, 10, 'chat-queue');
+        v2.dock.setSlot('friend-queue', ui.bar, 10, 'chat-queue', 'top');
       }
     } else if (queueSlotMounted) {
       queueSlotMounted = false;
       v2.dock.removeSlot('friend-queue');
     }
 
-    // 2. Feature 3 Reply Current Video Button
+    // 2. Feature 3 Reply Current Video Button (Top Bar, zone: 'top')
     const replyHidden = !(!!v2.getPref('quickReplyCurrent') && q.currentIndex >= 0);
     if (dockUiCache.replyHidden !== replyHidden) {
       dockUiCache.replyHidden = replyHidden;
       v2.dock.updateButton('chat-reply-current', { hidden: replyHidden });
     }
 
-    // 3. Feature 5 Quick Forward Button
+    // 3. Feature 5 Quick Forward Button (Top Bar, zone: 'top')
     const forwardHidden = !(!!v2.getPref('quickForwardEnabled') && hasVideoOrModal);
     const singlePinned = !forwardHidden ? getSingleQuickPinnedFriend() : null;
     const forwardLabel = singlePinned ? `快转给 ${truncateText(singlePinned.name, 6)}` : '快转';
@@ -2785,7 +3042,9 @@
         changedKeys.includes('friendQueueDirection') ||
         changedKeys.includes('quickReplyCurrent') ||
         changedKeys.includes('quickForwardEnabled') ||
-        changedKeys.includes('pinnedFriends')
+        changedKeys.includes('pinnedFriends') ||
+        changedKeys.includes('showTopBar') ||
+        changedKeys.includes('dockPosition')
       ) {
         if (!v2.getPref('friendQueueAutoNext') || !v2.getPref('friendQueueEnabled')) {
           cancelPendingAutoNext();
@@ -2798,7 +3057,11 @@
           ensureCommentListObserver();
         }
         if (isForwardPopoverOpen()) {
-          renderForwardPopoverContent();
+          if (changedKeys.includes('showTopBar') || changedKeys.includes('dockPosition')) {
+            closeForwardPopover();
+          } else {
+            renderForwardPopoverContent();
+          }
         }
         syncDockAndQueueUi();
       }

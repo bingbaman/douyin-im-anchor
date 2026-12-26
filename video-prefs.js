@@ -6,6 +6,8 @@
 
   const PREFS_STORAGE_KEY = 'dy_companion_v2_prefs_v1';
   const RECENT_FRIENDS_STORAGE_KEY = 'dy_companion_v2_recent_friends_v1';
+  const CLEAN_UI_SNAPSHOT_KEY = 'dy_companion_v2_clean_snapshot_v1';
+  const CLEAN_UI_KEYS = ['cleanDownloadPrompt', 'cleanHotSearch', 'cleanShopPromo', 'cleanSidebarExtra'];
   const MAX_RECENT_FRIENDS = 20;
   const MAX_PINNED_FRIENDS = 12;
 
@@ -58,11 +60,18 @@
     cleanHotSearch: false,
     cleanShopPromo: false,
     cleanSidebarExtra: false,
+
+    // Feature 11: 双区快捷按钮栏布局
+    showTopBar: true,
+    showBottomPills: true,
+    dockCollapsed: false,
   });
 
   const VALID_DIRECTIONS = new Set(['up', 'down']);
   const VALID_QUALITIES = new Set(['auto', '4k', '1080p', '720p', '540p']);
   const VALID_VISIBILITY_MODES = new Set(['native', 'autoPause', 'bgPlay']);
+  const VALID_DOCK_ZONES = new Set(['top', 'bottom']);
+  const VALID_DOCK_ACCENTS = new Set(['red', 'green', 'blue', 'amber']);
   const AWEME_ID_RE = /^\d{15,22}$/;
   const GENERIC_FRIEND_NAMES = new Set(['', '私信', '默认', 'default', '消息', '聊天']);
 
@@ -141,6 +150,10 @@
       cleanHotSearch: typeof src.cleanHotSearch === 'boolean' ? src.cleanHotSearch : DEFAULT_PREFS.cleanHotSearch,
       cleanShopPromo: typeof src.cleanShopPromo === 'boolean' ? src.cleanShopPromo : DEFAULT_PREFS.cleanShopPromo,
       cleanSidebarExtra: typeof src.cleanSidebarExtra === 'boolean' ? src.cleanSidebarExtra : DEFAULT_PREFS.cleanSidebarExtra,
+
+      showTopBar: typeof src.showTopBar === 'boolean' ? src.showTopBar : DEFAULT_PREFS.showTopBar,
+      showBottomPills: typeof src.showBottomPills === 'boolean' ? src.showBottomPills : DEFAULT_PREFS.showBottomPills,
+      dockCollapsed: typeof src.dockCollapsed === 'boolean' ? src.dockCollapsed : DEFAULT_PREFS.dockCollapsed,
     };
   }
 
@@ -383,6 +396,74 @@
     return Array.isArray(val) ? val.map((x) => (x && typeof x === 'object' ? { ...x } : x)) : val;
   }
 
+  function saveCleanUiSnapshot(p) {
+    if (!p || !CLEAN_UI_KEYS.some((k) => !!p[k])) return;
+    try {
+      const snap = {};
+      for (let i = 0; i < CLEAN_UI_KEYS.length; i++) {
+        const k = CLEAN_UI_KEYS[i];
+        snap[k] = !!p[k];
+      }
+      localStorage.setItem(CLEAN_UI_SNAPSHOT_KEY, JSON.stringify(snap));
+    } catch (_) {}
+  }
+
+  function loadCleanUiSnapshot() {
+    try {
+      const raw = localStorage.getItem(CLEAN_UI_SNAPSHOT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const snap = {};
+      let anyOn = false;
+      for (let i = 0; i < CLEAN_UI_KEYS.length; i++) {
+        const k = CLEAN_UI_KEYS[i];
+        snap[k] = !!parsed[k];
+        if (snap[k]) anyOn = true;
+      }
+      return anyOn ? snap : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isAnyCleanUiEnabled(p = currentPrefs) {
+    return CLEAN_UI_KEYS.some((k) => !!p[k]);
+  }
+
+  function countCleanUiEnabled(p = currentPrefs) {
+    let n = 0;
+    for (let i = 0; i < CLEAN_UI_KEYS.length; i++) {
+      if (p[CLEAN_UI_KEYS[i]]) n++;
+    }
+    return n;
+  }
+
+  function toggleQuickCleanUi() {
+    if (isAnyCleanUiEnabled(currentPrefs)) {
+      saveCleanUiSnapshot(currentPrefs);
+      updatePrefs({
+        cleanDownloadPrompt: false,
+        cleanHotSearch: false,
+        cleanShopPromo: false,
+        cleanSidebarExtra: false,
+      });
+      showCornerHud('界面轻净化：关', 1200);
+      return false;
+    }
+    const saved = loadCleanUiSnapshot();
+    const next = saved || {
+      cleanDownloadPrompt: true,
+      cleanHotSearch: true,
+      cleanShopPromo: true,
+      cleanSidebarExtra: false,
+    };
+    updatePrefs(next);
+    const count = countCleanUiEnabled(next);
+    showCornerHud(`界面轻净化：开（${count} 项）`, 1300);
+    return true;
+  }
+
   function updatePrefs(patch) {
     if (!patch || typeof patch !== 'object') return getPrefs();
     const prev = currentPrefs;
@@ -396,6 +477,9 @@
     if (!changedKeys.length) return getPrefs();
     currentPrefs = next;
     savePrefs(currentPrefs);
+    if (changedKeys.some((k) => CLEAN_UI_KEYS.includes(k)) && isAnyCleanUiEnabled(currentPrefs)) {
+      saveCleanUiSnapshot(currentPrefs);
+    }
     applyCleanUiClasses(currentPrefs);
     notifyPrefListeners(currentPrefs, changedKeys, prev);
     return getPrefs();
@@ -412,6 +496,9 @@
     if (keepPinned) {
       next.pinnedFriends = currentPrefs.pinnedFriends.map((f) => ({ ...f }));
     }
+    try {
+      localStorage.removeItem(CLEAN_UI_SNAPSHOT_KEY);
+    } catch (_) {}
     return updatePrefs(next);
   }
 
@@ -977,12 +1064,27 @@
     } else if (name === 'forward') {
       addPath('M13.5 3.2 2.5 7.4l4.4 1.8 1.8 4.4 4.8-10.4Z');
       addPath('M6.9 9.2 13.5 3.2');
-    } else if (name === 'prev') {
+    } else if (name === 'prev' || name === 'chevronLeft') {
       addPath('M10 3.5 5.5 8 10 12.5');
-    } else if (name === 'next') {
+    } else if (name === 'next' || name === 'chevronRight') {
       addPath('M6 3.5 10.5 8 6 12.5');
     } else if (name === 'speed') {
       addPath('M2.5 5 7 8l-4.5 3V5ZM8.5 5 13 8l-4.5 3V5Z');
+    } else if (name === 'live') {
+      const dot = document.createElementNS(ns, 'circle');
+      dot.setAttribute('cx', '8');
+      dot.setAttribute('cy', '8');
+      dot.setAttribute('r', '1.35');
+      dot.setAttribute('fill', 'currentColor');
+      svg.appendChild(dot);
+      addPath('M5.5 5.5a3.55 3.55 0 0 0 0 5M10.5 5.5a3.55 3.55 0 0 1 0 5');
+      addPath('M3.4 3.5a6.4 6.4 0 0 0 0 9M12.6 3.5a6.4 6.4 0 0 1 0 9');
+    } else if (name === 'ad') {
+      addPath('M2.6 6.6h2.4l5.2-2.7v8.2L5 9.4H2.6a.8.8 0 0 1-.8-.8V7.4a.8.8 0 0 1 .8-.8Z');
+      addPath('M4.9 9.4l.9 3.1');
+      addPath('M12.3 5.8a2.8 2.8 0 0 1 0 4.4');
+    } else if (name === 'playNext') {
+      addPath('M3.2 4.2 9.4 8l-6.2 3.8V4.2ZM12 4.2v7.6');
     } else if (name === 'pin') {
       addPath('M5.5 2.5h5l-.8 4.2 2.1 2.1H4.2l2.1-2.1-.8-4.2ZM8 8.8V14');
     } else if (name === 'check') {
@@ -990,7 +1092,8 @@
     } else if (name === 'skip') {
       addPath('M3 4.5 8.5 8 3 11.5v-7ZM10.5 4.5v7');
     } else if (name === 'clean') {
-      addPath('M8 2.2 9.4 6.1l3.9 1.4-3.9 1.4L8 12.8 6.6 8.9 2.7 7.5l3.9-1.4L8 2.2Z');
+      addPath('M7.6 2.2 8.9 5.9l3.7 1.3-3.7 1.3-1.3 3.7-1.3-3.7-3.7-1.3 3.7-1.3 1.3-3.7Z');
+      addPath('M12.6 2.5v2.2M11.5 3.6h2.2', { sw: '1.3' });
     } else if (name === 'close') {
       addPath('M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8');
     } else if (name === 'reset') {
@@ -1022,10 +1125,29 @@
   let activeToast = null;
   let activeToastTimer = 0;
 
+  function syncToastHostOffset(targetHost = toastHost) {
+    if (!targetHost) return;
+    let desiredTop = 68;
+    if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
+      try {
+        const tr = dockTopEl.getBoundingClientRect();
+        if (tr.height > 0 && tr.bottom > 0) {
+          desiredTop = Math.max(68, Math.round(tr.bottom + 12));
+        }
+      } catch (_) {}
+    }
+    const vh = window.innerHeight || 720;
+    targetHost.style.top = `${Math.min(Math.max(68, vh - 120), desiredTop)}px`;
+  }
+
   function ensureToastHost() {
-    if (toastHost && toastHost.isConnected) return toastHost;
+    if (toastHost && toastHost.isConnected) {
+      syncToastHostOffset(toastHost);
+      return toastHost;
+    }
     toastHost = document.createElement('div');
     toastHost.className = 'dy-cc-hud-toast-host';
+    syncToastHostOffset(toastHost);
     (document.body || document.documentElement).appendChild(toastHost);
     return toastHost;
   }
@@ -1193,20 +1315,27 @@
 
     // Anchor cleanly over active video top-center when available, else viewport top-center
     const targetVideo = opts.anchorVideo instanceof HTMLVideoElement ? opts.anchorVideo : getActiveVideo();
+    let topBarBottom = 0;
+    if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
+      try {
+        const tr = dockTopEl.getBoundingClientRect();
+        if (tr.height > 0 && tr.bottom > 0) topBarBottom = Math.round(tr.bottom + 10);
+      } catch (_) {}
+    }
     if (targetVideo && targetVideo.isConnected) {
       const r = targetVideo.getBoundingClientRect();
       if (r.width >= 160 && r.height >= 120) {
         const cx = Math.max(90, Math.min(window.innerWidth - 90, r.left + r.width * 0.5));
-        const top = Math.max(66, Math.min(window.innerHeight - 60, r.top + 56));
+        const top = Math.max(Math.max(66, topBarBottom), Math.min(window.innerHeight - 60, r.top + 56));
         el.style.left = `${Math.round(cx)}px`;
         el.style.top = `${Math.round(top)}px`;
       } else {
         el.style.left = '50%';
-        el.style.top = '112px';
+        el.style.top = `${Math.max(112, topBarBottom)}px`;
       }
     } else {
       el.style.left = '50%';
-      el.style.top = '112px';
+      el.style.top = `${Math.max(112, topBarBottom)}px`;
     }
 
     el.classList.add('is-visible');
@@ -1219,47 +1348,181 @@
   }
 
   // =========================================================
-  // Shared Video Companion Dock (with subtle Settings entry)
+  // Shared Dual-Zone Video Companion Dock
+  //   zone: 'top'    -> #dy-cc-dock-top (Friend queue / reply / quick-forward bar)
+  //   zone: 'bottom' -> #dy-cc-dock-bottom (Player & feed quick glassmorphic pills)
   // =========================================================
 
   const dockItems = new Map();
-  let dockEl = null;
+  let dockTopEl = null;
+  let dockBottomEl = null;
+  let dockTopVisibleCount = 0;
+  let dockBottomVisibleCount = 0;
   let dockRepoRaf = 0;
   let dockCheckTimer = 0;
-  let dockUserHidden = false;
+  let dockExpandTimer = 0;
+  let dockTopUserHidden = false;
+  let dockBottomUserHidden = false;
 
-  function ensureDock() {
-    if (dockEl && dockEl.isConnected) return dockEl;
-    dockEl = document.createElement('div');
-    dockEl.className = 'dy-cc-dock is-hidden';
-    dockEl.setAttribute('role', 'toolbar');
-    dockEl.setAttribute('aria-label', '抖音聊天伴侣快捷栏');
+  function normalizeDockZone(zone, fallback = 'bottom') {
+    if (typeof zone === 'string' && VALID_DOCK_ZONES.has(zone)) return zone;
+    return fallback;
+  }
+
+  function getDockPlacement(idOrZone) {
+    if (idOrZone === 'top' || idOrZone === 'bottom') return idOrZone;
+    if (typeof idOrZone === 'string' && dockItems.has(idOrZone)) {
+      return dockItems.get(idOrZone).zone || 'bottom';
+    }
+    return 'bottom';
+  }
+
+  function sanitizeAccent(val) {
+    return typeof val === 'string' && VALID_DOCK_ACCENTS.has(val) ? val : '';
+  }
+
+  function syncBuiltInDockButtons() {
+    if (!dockBottomEl && !dockTopEl) return;
+    const cleanOn = isAnyCleanUiEnabled(currentPrefs);
+    const cleanCount = countCleanUiEnabled(currentPrefs);
+    const cleanTitle = cleanOn
+      ? `界面轻净化已开启（${cleanCount} 项，点击一键暂停）`
+      : '一键开启界面轻净化（隐藏下载提示/热点/购物挂件）';
+
+    const cleanItem = dockItems.get('quick-clean-ui');
+    if (cleanItem) {
+      cleanItem.active = cleanOn;
+      cleanItem.title = cleanTitle;
+      if (cleanItem.el) syncDockButtonEl(cleanItem.el, cleanItem);
+    }
+
+    const collapsed = !!currentPrefs.dockCollapsed;
+    const collapseItem = dockItems.get('dock-collapse');
+    if (collapseItem) {
+      collapseItem.icon = collapsed ? 'chevronLeft' : 'chevronRight';
+      collapseItem.label = collapsed ? '伴侣' : '';
+      collapseItem.title = collapsed ? '展开右下角刷片快捷按钮' : '收起右下角刷片快捷按钮';
+      collapseItem.collapsedPill = collapsed;
+      if (collapseItem.el) syncDockButtonEl(collapseItem.el, collapseItem);
+    }
+
+    if (dockBottomEl) {
+      dockBottomEl.classList.toggle('is-collapsed', collapsed);
+    }
+    scheduleDockReposition();
+  }
+
+  function triggerDockExpandMotion() {
+    if (!dockBottomEl) return;
+    clearTimeout(dockExpandTimer);
+    dockBottomEl.classList.remove('is-expanding');
+    void dockBottomEl.offsetWidth;
+    dockBottomEl.classList.add('is-expanding');
+    dockExpandTimer = setTimeout(() => {
+      dockExpandTimer = 0;
+      dockBottomEl?.classList.remove('is-expanding');
+    }, 340);
+  }
+
+  function createDockContainer(zone) {
+    const el = document.createElement('div');
+    const isTop = zone === 'top';
+    el.id = isTop ? 'dy-cc-dock-top' : 'dy-cc-dock-bottom';
+    el.className = `dy-cc-dock ${isTop ? 'is-placement-top' : 'is-placement-bottom'} is-hidden`;
+    el.dataset.placement = zone;
+    el.dataset.zone = zone;
+    el.setAttribute('role', 'toolbar');
+    el.setAttribute('aria-label', isTop ? '抖音聊天伴侣好友互动栏' : '抖音聊天伴侣刷片快捷栏');
 
     // Isolate dock interactions from Douyin player click/dblclick/key handlers
     for (const ev of ['click', 'dblclick', 'pointerdown', 'mousedown', 'wheel']) {
-      dockEl.addEventListener(ev, (e) => e.stopPropagation());
+      el.addEventListener(ev, (e) => e.stopPropagation());
     }
 
-    (document.body || document.documentElement).appendChild(dockEl);
+    (document.body || document.documentElement).appendChild(el);
+    return el;
+  }
 
-    // Built-in subtle settings quick-entry button at the far right of the dock
+  function ensureDocks() {
+    let created = false;
+    if (!dockTopEl || !dockTopEl.isConnected) {
+      dockTopEl = createDockContainer('top');
+      created = true;
+    }
+    if (!dockBottomEl || !dockBottomEl.isConnected) {
+      dockBottomEl = createDockContainer('bottom');
+      created = true;
+    }
+
+    // Built-in Clean UI quick toggle pill (bottom zone)
+    if (!dockItems.has('quick-clean-ui')) {
+      const cleanOn = isAnyCleanUiEnabled(currentPrefs);
+      const cleanCount = countCleanUiEnabled(currentPrefs);
+      dockItems.set('quick-clean-ui', {
+        id: 'quick-clean-ui',
+        kind: 'button',
+        zone: 'bottom',
+        icon: 'clean',
+        label: '净化',
+        title: cleanOn
+          ? `界面轻净化已开启（${cleanCount} 项，点击一键暂停）`
+          : '一键开启界面轻净化（隐藏下载提示/热点/购物挂件）',
+        order: 270,
+        group: 'feed',
+        accent: 'green',
+        active: cleanOn,
+        hidden: false,
+        onClick: () => toggleQuickCleanUi(),
+        el: null,
+      });
+    }
+
+    // Built-in Settings gear pill (bottom zone)
     if (!dockItems.has('__settings__')) {
       dockItems.set('__settings__', {
         id: '__settings__',
         kind: 'button',
+        zone: 'bottom',
         icon: 'settings',
         label: '',
-        title: '打开伴侣设置中心',
-        order: 999,
+        title: '抖音聊天伴侣设置',
+        order: 990,
         group: 'meta',
-        active: false,
+        accent: 'red',
+        active: drawerOpen,
         hidden: false,
         onClick: () => toggleSettings(),
         el: null,
       });
     }
-    renderDock();
-    return dockEl;
+
+    // Built-in Collapse / Expand pill (bottom zone)
+    if (!dockItems.has('dock-collapse')) {
+      const collapsed = !!currentPrefs.dockCollapsed;
+      dockItems.set('dock-collapse', {
+        id: 'dock-collapse',
+        kind: 'button',
+        zone: 'bottom',
+        icon: collapsed ? 'chevronLeft' : 'chevronRight',
+        label: collapsed ? '伴侣' : '',
+        title: collapsed ? '展开右下角刷片快捷按钮' : '收起右下角刷片快捷按钮',
+        order: 999,
+        group: 'meta',
+        accent: '',
+        active: false,
+        hidden: false,
+        collapsedPill: collapsed,
+        onClick: () => {
+          const next = !currentPrefs.dockCollapsed;
+          if (!next) triggerDockExpandMotion();
+          setPref('dockCollapsed', next);
+        },
+        el: null,
+      });
+    }
+
+    if (created) renderDock();
+    return { top: dockTopEl, bottom: dockBottomEl };
   }
 
   function buildDockButtonEl(item) {
@@ -1279,45 +1542,57 @@
     btn.title = item.title || item.label || '';
     btn.setAttribute('aria-label', item.title || item.label || item.id);
     btn.classList.toggle('is-on', !!item.active);
-    btn.classList.toggle('is-icon-only', !item.label);
+    btn.classList.toggle('is-collapsed-pill', !!item.collapsedPill);
+    btn.classList.toggle('is-icon-only', !item.label && !item.collapsedPill);
+    const accent = sanitizeAccent(item.accent);
+    if (accent) btn.dataset.accent = accent;
+    else btn.removeAttribute('data-accent');
     btn.style.display = item.hidden ? 'none' : '';
+
     const children = [];
-    if (item.icon) {
-      if (typeof item.icon === 'string' && item.icon.length <= 2 && /[^\w-]/.test(item.icon)) {
-        const sp = document.createElement('span');
-        sp.className = 'dy-cc-dock-emoji';
-        sp.textContent = item.icon;
-        children.push(sp);
-      } else {
-        children.push(createIcon(item.icon, 13));
-      }
-    }
-    if (item.label) {
+    if (item.collapsedPill) {
+      const dot = document.createElement('span');
+      dot.className = 'dy-cc-dock-dot';
       const txt = document.createElement('span');
       txt.className = 'dy-cc-dock-label';
-      txt.textContent = item.label;
-      children.push(txt);
-    }
-    if (item.badge) {
-      const b = document.createElement('span');
-      b.className = 'dy-cc-dock-badge';
-      b.textContent = String(item.badge);
-      children.push(b);
+      txt.textContent = item.label || '伴侣';
+      children.push(dot, txt);
+    } else {
+      if (item.icon) {
+        if (typeof item.icon === 'string' && item.icon.length <= 2 && /[^\w-]/.test(item.icon)) {
+          const sp = document.createElement('span');
+          sp.className = 'dy-cc-dock-emoji';
+          sp.textContent = item.icon;
+          children.push(sp);
+        } else {
+          children.push(createIcon(item.icon, 12));
+        }
+      }
+      if (item.label) {
+        const txt = document.createElement('span');
+        txt.className = 'dy-cc-dock-label';
+        txt.textContent = item.label;
+        children.push(txt);
+      }
+      if (item.badge) {
+        const b = document.createElement('span');
+        b.className = 'dy-cc-dock-badge';
+        b.textContent = String(item.badge);
+        children.push(b);
+      }
     }
     btn.replaceChildren(...children);
   }
 
-  function renderDock() {
-    if (!dockEl) return;
-    const sorted = Array.from(dockItems.values()).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  function renderDockZone(container, items, includeSeparators) {
     const frag = document.createDocumentFragment();
     let prevGroup = null;
     let visibleCount = 0;
 
-    for (let i = 0; i < sorted.length; i++) {
-      const item = sorted[i];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (item.hidden) continue;
-      if (prevGroup !== null && item.group && item.group !== prevGroup && visibleCount > 0) {
+      if (includeSeparators && prevGroup !== null && item.group && item.group !== prevGroup && visibleCount > 0) {
         const sep = document.createElement('span');
         sep.className = 'dy-cc-dock-sep';
         frag.appendChild(sep);
@@ -1334,23 +1609,176 @@
       visibleCount++;
     }
 
-    dockEl.replaceChildren(frag);
-    dockEl.classList.toggle('is-compact-only', visibleCount <= 1);
+    container.replaceChildren(frag);
+    return visibleCount;
+  }
+
+  function renderDock() {
+    if (!dockTopEl && !dockBottomEl) return;
+    const sorted = Array.from(dockItems.values()).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    const topItems = [];
+    const bottomItems = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const item = sorted[i];
+      if (item.zone === 'top') topItems.push(item);
+      else bottomItems.push(item);
+    }
+
+    if (dockTopEl) {
+      dockTopVisibleCount = renderDockZone(dockTopEl, topItems, true);
+      dockTopEl.classList.toggle('is-empty', dockTopVisibleCount === 0);
+      dockTopEl.classList.toggle('is-compact-only', dockTopVisibleCount === 1);
+    }
+    if (dockBottomEl) {
+      dockBottomVisibleCount = renderDockZone(dockBottomEl, bottomItems, false);
+      dockBottomEl.classList.toggle('is-empty', dockBottomVisibleCount === 0);
+      dockBottomEl.classList.toggle('is-collapsed', !!currentPrefs.dockCollapsed);
+      dockBottomEl.classList.toggle('is-compact-only', dockBottomVisibleCount <= 2);
+    }
     repositionDock();
   }
 
-  function repositionDock() {
-    if (!dockEl || !dockEl.isConnected) return;
-    if (dockUserHidden) {
-      dockEl.classList.add('is-hidden');
-      return;
+  function isClearScreenActiveInScope(scopeEl) {
+    if (!scopeEl || !scopeEl.isConnected) return false;
+    try {
+      const swNodes = scopeEl.querySelectorAll(
+        '.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting'
+      );
+      for (let i = 0; i < swNodes.length; i++) {
+        const sw = swNodes[i];
+        if (
+          sw.classList.contains('xg-switch-checked') ||
+          sw.classList.contains('douyin-player-switch-checked') ||
+          !!sw.querySelector('.xg-switch-checked, .douyin-player-switch-checked')
+        ) {
+          return true;
+        }
+      }
+      const hiddenArea = scopeEl.querySelector('.immersive-player-switch-on-hide-interaction-area');
+      if (hiddenArea) {
+        const cs = getComputedStyle(hiddenArea);
+        if (cs.display === 'none' || parseFloat(cs.opacity) < 0.05) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function findPlayerControlsRect(scopeEl, stageRect, vh) {
+    if (!scopeEl || !scopeEl.isConnected) return null;
+    try {
+      const nodes = scopeEl.querySelectorAll(
+        'xg-controls, .xgplayer-controls, .douyin-player-controls, .douyin-player-controls-inner'
+      );
+      let bestRect = null;
+      const minTop = stageRect.top + stageRect.height * 0.45;
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (!el.isConnected) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 120 || r.height < 20 || r.height > 96) continue;
+        if (r.top < minTop || r.bottom > vh + 16) continue;
+        try {
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none') continue;
+        } catch (_) {}
+        if (!bestRect || r.top < bestRect.top) {
+          bestRect = r;
+        }
+      }
+      return bestRect;
+    } catch (_) {
+      return null;
     }
-    let r = null;
+  }
+
+  function findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight = 44) {
+    if (!scopeEl || !scopeEl.isConnected) return Infinity;
+    let minLeft = Infinity;
+    try {
+      const icons = scopeEl.querySelectorAll(
+        '[data-e2e="video-player-share"], [data-e2e="feed-comment-icon"], [data-e2e="video-player-digg"], [data-e2e="video-player-collect"], [data-e2e="video-player-more"]'
+      );
+      const midX = stageRect.left + stageRect.width * 0.5;
+      const clearance = Math.max(44, Number(bandHeight) || 44);
+      for (let i = 0; i < icons.length; i++) {
+        const el = icons[i];
+        if (!el.isConnected) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 14 || r.height < 14) continue;
+        if (r.left < midX) continue;
+        if (r.bottom <= bottomAnchorY - clearance || r.top >= bottomAnchorY + 20) continue;
+        try {
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+            continue;
+          }
+        } catch (_) {}
+        if (r.left < minLeft) minLeft = r.left;
+      }
+    } catch (_) {}
+    return minLeft;
+  }
+
+  function findLeftCaptionRight(scopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight = 44) {
+    if (!scopeEl || !scopeEl.isConnected) return 0;
+    try {
+      const cap = scopeEl.querySelector('[data-e2e="video-info"]');
+      if (!cap || !cap.isConnected) return 0;
+      const r = cap.getBoundingClientRect();
+      if (r.width < 40 || r.height < 18) return 0;
+      if (r.width >= stageRect.width * 0.82) return 0;
+      if (r.left > stageRect.left + stageRect.width * 0.35) return 0;
+      const clearance = Math.max(44, Number(bandHeight) || 44);
+      if (r.bottom <= bottomAnchorY - clearance || r.top >= bottomAnchorY + 8) return 0;
+      if (r.right >= rightEdge - 140) return 0;
+      try {
+        const cs = getComputedStyle(cap);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+          return 0;
+        }
+      } catch (_) {}
+      return r.right;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function repositionDock() {
+    if ((!dockTopEl || !dockTopEl.isConnected) && (!dockBottomEl || !dockBottomEl.isConnected)) return;
+
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    let videoRect = null;
+    let stageRect = null;
+    let scopeEl = null;
+    let outerScopeEl = null;
     let isModal = false;
+
     const ctx = getActiveVideoContext();
     if (ctx && ctx.rect && ctx.rect.width >= 180 && ctx.rect.height >= 140) {
-      r = ctx.rect;
+      videoRect = ctx.rect;
       isModal = ctx.isModal;
+      const playerHost =
+        ctx.video.closest('.xgplayer, .douyin-player') ||
+        ctx.video.closest('[data-e2e="feed-active-video"]') ||
+        ctx.container;
+      scopeEl =
+        ctx.video.closest('[data-e2e="feed-active-video"]') ||
+        playerHost ||
+        ctx.video.parentElement;
+      outerScopeEl =
+        ctx.video.closest('[data-e2e="feed-item"]') ||
+        ctx.video.closest('[data-e2e="modal-video-container"]') ||
+        scopeEl;
+      if (playerHost && playerHost.isConnected) {
+        const pr = playerHost.getBoundingClientRect();
+        if (pr.width >= 180 && pr.height >= 140 && pr.width >= videoRect.width - 4 && pr.width <= vw + 8) {
+          stageRect = pr;
+        }
+      }
+      if (!stageRect) stageRect = videoRect;
     } else {
       // Fallback for photo-album modals (type 77 with .hideXgVideo) so queue controls stay visible
       const modalRoot = document.querySelector('[data-e2e="modal-video-container"]');
@@ -1358,24 +1786,116 @@
         const anchorEl = modalRoot.querySelector('[data-e2e="feed-active-video"], #slidelist') || modalRoot;
         const mr = anchorEl.getBoundingClientRect();
         if (mr.width >= 180 && mr.height >= 140) {
-          r = mr;
+          videoRect = mr;
+          stageRect = mr;
+          scopeEl = anchorEl;
+          outerScopeEl = modalRoot;
           isModal = true;
         }
       }
     }
-    if (!r) {
-      dockEl.classList.add('is-hidden');
+
+    if (!stageRect) {
+      dockTopEl?.classList.add('is-hidden');
+      dockBottomEl?.classList.add('is-hidden');
+      syncToastHostOffset();
       return;
     }
 
-    dockEl.classList.remove('is-hidden');
-    const vw = window.innerWidth || 1280;
-    const dockW = dockEl.offsetWidth || 160;
-    const cx = r.left + r.width * 0.5;
-    const left = Math.max(12, Math.min(vw - dockW - 12, cx - dockW * 0.5));
-    const top = Math.max(isModal ? 14 : 66, Math.min(window.innerHeight - 54, r.top + 12));
-    dockEl.style.left = `${Math.round(left)}px`;
-    dockEl.style.top = `${Math.round(top)}px`;
+    const clearScreenActive =
+      isClearScreenActiveInScope(scopeEl) ||
+      (outerScopeEl && outerScopeEl !== scopeEl && isClearScreenActiveInScope(outerScopeEl));
+
+    // 1. Top Bar (#dy-cc-dock-top): Friend interaction & queue bar (auto-hides when empty or disabled)
+    if (dockTopEl && dockTopEl.isConnected) {
+      const showTop = !dockTopUserHidden && !!currentPrefs.showTopBar && dockTopVisibleCount > 0;
+      if (!showTop) {
+        dockTopEl.classList.add('is-hidden');
+      } else {
+        dockTopEl.classList.toggle('is-clear-screen', clearScreenActive);
+        dockTopEl.classList.remove('is-hidden');
+        dockTopEl.style.right = 'auto';
+        dockTopEl.style.bottom = 'auto';
+        dockTopEl.style.maxWidth = `${Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)))}px`;
+        const dockW = dockTopEl.offsetWidth || 160;
+        const cx = stageRect.left + stageRect.width * 0.5;
+        const left = Math.max(12, Math.min(vw - dockW - 12, cx - dockW * 0.5));
+        const top = Math.max(isModal ? 14 : 66, Math.min(vh - 54, stageRect.top + 12));
+        dockTopEl.style.left = `${Math.round(left)}px`;
+        dockTopEl.style.top = `${Math.round(top)}px`;
+      }
+    }
+
+    // 2. Bottom-Right Pills (#dy-cc-dock-bottom): Collision-aware floating glassmorphic pills
+    if (dockBottomEl && dockBottomEl.isConnected) {
+      const showBottom = !dockBottomUserHidden && !!currentPrefs.showBottomPills && dockBottomVisibleCount > 0;
+      if (!showBottom) {
+        dockBottomEl.classList.add('is-hidden');
+      } else {
+        dockBottomEl.classList.toggle('is-collapsed', !!currentPrefs.dockCollapsed);
+        dockBottomEl.classList.toggle('is-clear-screen', clearScreenActive);
+        dockBottomEl.classList.remove('is-hidden');
+
+        const controlsRect =
+          findPlayerControlsRect(scopeEl, stageRect, vh) ||
+          (outerScopeEl && outerScopeEl !== scopeEl ? findPlayerControlsRect(outerScopeEl, stageRect, vh) : null);
+        const rawBottomY = controlsRect ? controlsRect.top - 10 : stageRect.bottom - 58;
+        const minBottomY = Math.max(52, stageRect.top + 44);
+        const bottomAnchorY = Math.max(minBottomY, Math.min(vh - 14, rawBottomY));
+        const visLeft = Math.max(8, stageRect.left);
+        const cssBottom = Math.max(12, Math.round(vh - bottomAnchorY));
+
+        dockBottomEl.style.left = 'auto';
+        dockBottomEl.style.top = 'auto';
+        dockBottomEl.style.bottom = `${cssBottom}px`;
+
+        const applyBottomPass = (bandHeight) => {
+          let rightEdge = Math.min(vw - 14, stageRect.right - 16);
+          const actionColLeft = Math.min(
+            findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight),
+            outerScopeEl && outerScopeEl !== scopeEl
+              ? findRightActionColumnLeft(outerScopeEl, stageRect, bottomAnchorY, bandHeight)
+              : Infinity
+          );
+          if (actionColLeft < Infinity) {
+            rightEdge = Math.min(rightEdge, actionColLeft - 12);
+          }
+          rightEdge = Math.max(visLeft + 120, rightEdge);
+
+          let maxWidth = Math.max(140, Math.min(stageRect.width - 32, rightEdge - stageRect.left - 16));
+          const captionRight =
+            findLeftCaptionRight(scopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight) ||
+            (outerScopeEl && outerScopeEl !== scopeEl
+              ? findLeftCaptionRight(outerScopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight)
+              : 0);
+          if (captionRight > 0) {
+            maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - captionRight - 14));
+          }
+          maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - 10, vw - 24));
+
+          const cssRight = Math.max(10, Math.round(vw - rightEdge));
+          const roundedMaxW = Math.round(maxWidth);
+          dockBottomEl.style.right = `${cssRight}px`;
+          dockBottomEl.style.maxWidth = `${roundedMaxW}px`;
+          return { cssRight, roundedMaxW };
+        };
+
+        let bandHeight = 44;
+        let prevLayout = applyBottomPass(bandHeight);
+        for (let pass = 0; pass < 2; pass++) {
+          const measuredBand = Math.max(44, (dockBottomEl.offsetHeight || 28) + 14);
+          if (measuredBand <= bandHeight) break;
+          bandHeight = measuredBand;
+          const nextLayout = applyBottomPass(bandHeight);
+          if (nextLayout.cssRight === prevLayout.cssRight && nextLayout.roundedMaxW === prevLayout.roundedMaxW) {
+            break;
+          }
+          prevLayout = nextLayout;
+        }
+      }
+    }
+
+    syncToastHostOffset();
   }
 
   function scheduleDockReposition() {
@@ -1389,15 +1909,17 @@
   const dock = {
     registerButton(spec) {
       if (!spec || !spec.id) return;
-      ensureDock();
+      ensureDocks();
       const prev = dockItems.get(spec.id);
       const item = {
         id: spec.id,
         kind: 'button',
+        zone: normalizeDockZone(spec.zone, prev?.zone || 'bottom'),
         icon: spec.icon || '',
         label: spec.label || '',
         title: spec.title || '',
         badge: spec.badge || '',
+        accent: sanitizeAccent(spec.accent),
         order: typeof spec.order === 'number' ? spec.order : 100,
         group: spec.group || 'main',
         active: !!spec.active,
@@ -1411,12 +1933,20 @@
     updateButton(id, patch) {
       const item = dockItems.get(id);
       if (!item || !patch) return;
-      const orderOrVisChanged =
-        ('order' in patch && patch.order !== item.order) ||
-        ('hidden' in patch && !!patch.hidden !== !!item.hidden) ||
-        ('group' in patch && patch.group !== item.group);
-      Object.assign(item, patch);
-      if (orderOrVisChanged || !item.el) {
+      const normalizedPatch = { ...patch };
+      if ('accent' in normalizedPatch) {
+        normalizedPatch.accent = sanitizeAccent(normalizedPatch.accent);
+      }
+      if ('zone' in normalizedPatch) {
+        normalizedPatch.zone = normalizeDockZone(normalizedPatch.zone, item.zone || 'bottom');
+      }
+      const layoutChanged =
+        ('order' in normalizedPatch && normalizedPatch.order !== item.order) ||
+        ('hidden' in normalizedPatch && !!normalizedPatch.hidden !== !!item.hidden) ||
+        ('group' in normalizedPatch && normalizedPatch.group !== item.group) ||
+        ('zone' in normalizedPatch && normalizedPatch.zone !== item.zone);
+      Object.assign(item, normalizedPatch);
+      if (layoutChanged || !item.el) {
         renderDock();
       } else {
         syncDockButtonEl(item.el, item);
@@ -1424,15 +1954,17 @@
       }
     },
     removeButton(id) {
-      if (id === '__settings__') return;
+      if (id === '__settings__' || id === 'dock-collapse') return;
       if (dockItems.delete(id)) renderDock();
     },
-    setSlot(id, element, order = 50, group = 'queue') {
+    setSlot(id, element, order = 50, group = 'queue', zone = 'top') {
       if (!id || !element) return;
-      ensureDock();
+      ensureDocks();
+      const resolvedZone = normalizeDockZone(typeof zone === 'object' && zone ? zone.zone : zone, 'top');
       dockItems.set(id, {
         id,
         kind: 'slot',
+        zone: resolvedZone,
         element,
         order,
         group,
@@ -1443,23 +1975,54 @@
     removeSlot(id) {
       if (dockItems.delete(id)) renderDock();
     },
-    setVisible(visible) {
-      dockUserHidden = !visible;
+    setVisible(visible, zone) {
+      if (zone === 'top') {
+        dockTopUserHidden = !visible;
+      } else if (zone === 'bottom') {
+        dockBottomUserHidden = !visible;
+      } else {
+        dockTopUserHidden = !visible;
+        dockBottomUserHidden = !visible;
+      }
       repositionDock();
     },
+    getPlacement: getDockPlacement,
+    isCollapsed: () => !!currentPrefs.dockCollapsed,
+    isTopVisible: () => !!(dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')),
+    isBottomVisible: () => !!(dockBottomEl && dockBottomEl.isConnected && !dockBottomEl.classList.contains('is-hidden')),
     reposition: scheduleDockReposition,
-    getElement: () => ensureDock(),
+    getElement: (zone) => {
+      const docks = ensureDocks();
+      if (zone === 'top') return docks.top;
+      return docks.bottom;
+    },
+    getElements: () => ensureDocks(),
+    getButtonElement: (id) => dockItems.get(id)?.el || null,
   };
 
   function startDockMonitor() {
     if (dockCheckTimer) return;
-    ensureDock();
+    ensureDocks();
     repositionDock();
     scanCleanUiTargets();
     window.addEventListener('resize', scheduleDockReposition, { passive: true });
+    document.addEventListener('fullscreenchange', scheduleDockReposition, { passive: true });
     document.addEventListener('play', () => {
       scheduleDockReposition();
       scheduleCleanUiScan();
+    }, true);
+    document.addEventListener('click', (e) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest('.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting')
+      ) {
+        setTimeout(scheduleDockReposition, 80);
+      }
+    }, true);
+    window.addEventListener('keyup', (e) => {
+      if ((e.key === 'j' || e.key === 'J') && !isTypingElement()) {
+        setTimeout(scheduleDockReposition, 100);
+      }
     }, true);
     dockCheckTimer = setInterval(() => {
       if (!document.hidden) {
@@ -1668,6 +2231,30 @@
     return box;
   }
 
+  function buildDockLayoutCard(p) {
+    return buildSectionCard('快捷按钮栏', [
+      buildToggleRow({
+        label: '显示顶部聊天互动栏',
+        desc: '在视频顶部显示好友视频队列、引用回复与快转栏（无可用项时自动隐藏）',
+        checked: p.showTopBar,
+        onChange: (v) => setPref('showTopBar', v),
+      }),
+      buildToggleRow({
+        label: '显示右下角刷片小按钮',
+        desc: '在视频右下角控制条上方显示截帧、倍速、连播、跳直播/广告与净化胶囊',
+        checked: p.showBottomPills,
+        onChange: (v) => setPref('showBottomPills', v),
+      }),
+      buildToggleRow({
+        label: '右下角收起为迷你「伴侣」胶囊',
+        desc: '仅保留角落「伴侣」小胶囊，点击可随时展开右下角刷片小按钮',
+        checked: p.dockCollapsed,
+        disabled: !p.showBottomPills,
+        onChange: (v) => setPref('dockCollapsed', v),
+      }),
+    ]);
+  }
+
   function renderDrawerContent() {
     if (!drawerContentEl) return;
     const p = currentPrefs;
@@ -1772,6 +2359,8 @@
           p.quickForwardEnabled ? buildFriendsManagerBlock(p) : null,
         ])
       );
+
+      frag.appendChild(buildDockLayoutCard(p));
     } else {
       frag.appendChild(
         buildSectionCard('推荐流自动跳过', [
@@ -1949,6 +2538,8 @@
           }),
         ])
       );
+
+      frag.appendChild(buildDockLayoutCard(p));
     }
 
     drawerContentEl.replaceChildren(frag);
@@ -2003,7 +2594,7 @@
     title.textContent = '抖音聊天伴侣';
     const ver = document.createElement('span');
     ver.className = 'dy-cc-ver-pill';
-    ver.textContent = 'v2.0';
+    ver.textContent = 'v2.1';
     titleRow.append(dot, title, ver);
     const sub = document.createElement('div');
     sub.className = 'dy-cc-drawer-sub';
@@ -2118,7 +2709,17 @@
     return drawerOpen;
   }
 
-  onPrefChange(() => scheduleDrawerRefresh());
+  onPrefChange((_prefs, changedKeys) => {
+    scheduleDrawerRefresh();
+    if (
+      changedKeys.includes('showTopBar') ||
+      changedKeys.includes('showBottomPills') ||
+      changedKeys.includes('dockCollapsed') ||
+      changedKeys.some((k) => CLEAN_UI_KEYS.includes(k))
+    ) {
+      syncBuiltInDockButtons();
+    }
+  });
   onRecentFriendsChange(() => scheduleDrawerRefresh());
 
   if (document.body) {
@@ -2132,7 +2733,7 @@
   // =========================================================
 
   const v2 = {
-    version: '2.0.0',
+    version: '2.1.0',
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,
 

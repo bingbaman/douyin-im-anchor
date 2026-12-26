@@ -59,8 +59,13 @@
   let inspectTimer = 0;
   let heartbeatTimer = 0;
   let rootObserver = null;
-  let dockAutoNextRegistered = false;
-  let lastDockHidden = null;
+  let dockPillsRegistered = false;
+  const lastDockPillState = {
+    hidden: null,
+    autoNext: null,
+    skipLive: null,
+    skipAds: null,
+  };
 
   // =========================================================
   // React Fiber & DOM Helpers
@@ -1036,24 +1041,66 @@
   }
 
   // =========================================================
-  // Dock Quick Toggle & Coordination
+  // Dock Quick Toggles & Coordination (Auto-Next / Skip Live / Skip Ads)
   // =========================================================
 
+  function buildFallbackIconSvg(paths, size = 13) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < paths.length; i++) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', paths[i]);
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.45');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function resolveDockIcon(name, fallbackPaths) {
+    try {
+      if (typeof v2.createIcon === 'function') {
+        const probe = v2.createIcon(name, 13);
+        const unknownProbe = v2.createIcon('__dy_unknown_icon_probe__', 13);
+        if (probe && unknownProbe && probe.innerHTML !== unknownProbe.innerHTML) {
+          return name;
+        }
+      }
+    } catch (_) {}
+    return buildFallbackIconSvg(fallbackPaths, 13);
+  }
+
   function syncDockButton() {
+    if (!v2.dock?.registerButton) return;
     const prefs = v2.getPrefs();
     const shouldHide = isImModalOpen() || !getMainSlideList();
+    const autoNextOn = !!prefs.autoNextFeed;
+    const skipLiveOn = !!prefs.skipLive;
+    const skipAdsOn = !!prefs.skipAds;
 
-    if (!dockAutoNextRegistered) {
-      dockAutoNextRegistered = true;
-      lastDockHidden = shouldHide;
+    if (!dockPillsRegistered) {
+      dockPillsRegistered = true;
+      lastDockPillState.hidden = shouldHide;
+      lastDockPillState.autoNext = autoNextOn;
+      lastDockPillState.skipLive = skipLiveOn;
+      lastDockPillState.skipAds = skipAdsOn;
+
       v2.dock.registerButton({
         id: 'feed-auto-next',
-        icon: 'skip',
+        icon: resolveDockIcon('skip', ['M3 4.5 8.5 8 3 11.5v-7Z', 'M10.5 4.5v7']),
         label: '连播',
         title: '推荐流播完自动下一条（点此切换）',
         order: 240,
         group: 'feed',
-        active: !!prefs.autoNextFeed,
+        zone: 'bottom',
+        active: autoNextOn,
         hidden: shouldHide,
         onClick: () => {
           const next = !v2.getPref('autoNextFeed');
@@ -1073,15 +1120,81 @@
           }
         },
       });
+
+      v2.dock.registerButton({
+        id: 'feed-skip-live',
+        icon: resolveDockIcon('live', [
+          'M2.6 5.4h10.8a1 1 0 0 1 1 1v5.6a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1V6.4a1 1 0 0 1 1-1Z',
+          'M5.4 3 8 5.4 10.6 3',
+          'M5.4 9.2h5.2',
+        ]),
+        label: '跳直播',
+        title: '刷推荐流自动跳过直播间（点击开关）',
+        order: 250,
+        group: 'feed',
+        zone: 'bottom',
+        active: skipLiveOn,
+        accent: 'amber',
+        hidden: shouldHide,
+        onClick: () => {
+          const cur = !!v2.getPref('skipLive');
+          const next = !cur;
+          v2.setPref('skipLive', next);
+          const slideInfo = getActiveFeedSlide();
+          v2.showCornerHud(
+            next ? '已开启自动跳过直播间' : '已关闭自动跳过直播间',
+            1300,
+            { anchorVideo: slideInfo?.videoEl }
+          );
+        },
+      });
+
+      v2.dock.registerButton({
+        id: 'feed-skip-ads',
+        icon: resolveDockIcon('ad', [
+          'M8 2.2 13.2 4.3v3.5c0 3.1-2.2 5.3-5.2 6-3-.7-5.2-2.9-5.2-6V4.3L8 2.2Z',
+          'M5.6 5.6 10.4 10.4',
+        ]),
+        label: '跳广告',
+        title: '刷推荐流自动跳过广告与推广（点击开关）',
+        order: 260,
+        group: 'feed',
+        zone: 'bottom',
+        active: skipAdsOn,
+        accent: 'amber',
+        hidden: shouldHide,
+        onClick: () => {
+          const cur = !!v2.getPref('skipAds');
+          const next = !cur;
+          v2.setPref('skipAds', next);
+          const slideInfo = getActiveFeedSlide();
+          v2.showCornerHud(
+            next ? '已开启自动跳过广告' : '已关闭自动跳过广告',
+            1300,
+            { anchorVideo: slideInfo?.videoEl }
+          );
+        },
+      });
       return;
     }
 
-    const patch = { active: !!prefs.autoNextFeed };
-    if (shouldHide !== lastDockHidden) {
-      patch.hidden = shouldHide;
-      lastDockHidden = shouldHide;
+    const hiddenChanged = shouldHide !== lastDockPillState.hidden;
+    if (hiddenChanged) {
+      lastDockPillState.hidden = shouldHide;
     }
-    v2.dock.updateButton('feed-auto-next', patch);
+
+    if (hiddenChanged || autoNextOn !== lastDockPillState.autoNext) {
+      lastDockPillState.autoNext = autoNextOn;
+      v2.dock.updateButton('feed-auto-next', { active: autoNextOn, hidden: shouldHide });
+    }
+    if (hiddenChanged || skipLiveOn !== lastDockPillState.skipLive) {
+      lastDockPillState.skipLive = skipLiveOn;
+      v2.dock.updateButton('feed-skip-live', { active: skipLiveOn, hidden: shouldHide });
+    }
+    if (hiddenChanged || skipAdsOn !== lastDockPillState.skipAds) {
+      lastDockPillState.skipAds = skipAdsOn;
+      v2.dock.updateButton('feed-skip-ads', { active: skipAdsOn, hidden: shouldHide });
+    }
   }
 
   // =========================================================

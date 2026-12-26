@@ -25,12 +25,20 @@
   const FRAME_STEP_SEC = 1 / 30;
   const MICRO_SCRUB_SEC = 5;
   const VOLUME_STEP = 0.05;
+  const SPEED_CYCLE_STEPS = [1.0, 1.25, 1.5, 2.0];
 
   let cachedFiberKey = '';
 
-  // Feature 4 state
+  // Feature 4 & Quick-Speed Dock state
   let captureDockRegistered = false;
   let lastCaptureDockHidden = null;
+  let speedDockRegistered = false;
+  const lastSpeedDockState = {
+    hidden: null,
+    label: '',
+    active: null,
+    title: '',
+  };
 
   // Feature 8 state
   let lastAppliedSlideSig = '';
@@ -529,7 +537,265 @@
     };
   }
 
+  function buildFallbackIconSvg(paths, size = 13) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < paths.length; i++) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', paths[i]);
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.45');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function resolveDockIcon(name, fallbackPaths) {
+    try {
+      if (typeof v2.createIcon === 'function') {
+        const probe = v2.createIcon(name, 13);
+        const unknownProbe = v2.createIcon('__dy_unknown_icon_probe__', 13);
+        if (probe && unknownProbe && probe.innerHTML !== unknownProbe.innerHTML) {
+          return name;
+        }
+      }
+    } catch (_) {}
+    return buildFallbackIconSvg(fallbackPaths, 13);
+  }
+
+  function getCurrentDisplayRate(ctx = null) {
+    if (holdState.active && Number.isFinite(holdState.activeRate) && holdState.activeRate > 0) {
+      return Math.round(holdState.activeRate * 100) / 100;
+    }
+    const video = ctx?.video || getActiveVideo();
+    if (video && Number.isFinite(video.playbackRate) && video.playbackRate > 0) {
+      return Math.round(video.playbackRate * 100) / 100;
+    }
+    if (v2.getPref('rememberSpeed')) {
+      const prefRate = Number(v2.getPref('defaultSpeed'));
+      if (Number.isFinite(prefRate) && prefRate > 0) {
+        return Math.round(prefRate * 100) / 100;
+      }
+    }
+    return 1.0;
+  }
+
+  function getNextCycleSpeed(curRate) {
+    const r = Number.isFinite(curRate) && curRate > 0 ? curRate : 1.0;
+    for (let i = 0; i < SPEED_CYCLE_STEPS.length; i++) {
+      if (Math.abs(r - SPEED_CYCLE_STEPS[i]) < 0.01) {
+        return SPEED_CYCLE_STEPS[(i + 1) % SPEED_CYCLE_STEPS.length];
+      }
+    }
+    for (let i = 0; i < SPEED_CYCLE_STEPS.length; i++) {
+      if (SPEED_CYCLE_STEPS[i] > r + 0.01) {
+        return SPEED_CYCLE_STEPS[i];
+      }
+    }
+    return SPEED_CYCLE_STEPS[0];
+  }
+
+  function clearSlideSpeedClickCache(sig) {
+    if (!sig) return;
+    const prefix = `${sig}|`;
+    for (const key of appliedSpeedClickSet) {
+      if (key.startsWith(prefix)) appliedSpeedClickSet.delete(key);
+    }
+  }
+
+  function applySpeed(rate, opts = {}) {
+    const targetRate = Math.round(Math.max(0.5, Math.min(3.0, Number(rate) || 1.0)) * 100) / 100;
+
+    // Explicit speed change cleanly cancels any active temporary hold-to-speed without snapping back to preRate
+    if (holdState.active && opts.fromHold !== true) {
+      clearTimeout(mouseHoldTimer);
+      mouseHoldTimer = 0;
+      mouseDownPos = null;
+      mouseHoldVideo = null;
+      clearTimeout(keyHoldTimer);
+      keyHoldTimer = 0;
+      keyHoldCode = '';
+      keyHoldVideo = null;
+      holdState.active = false;
+      holdState.trigger = '';
+      holdState.keyCode = '';
+      holdState.video = null;
+      v2.hideCornerHud?.();
+    }
+
+    const activeCtx = opts.ctx || getActiveVideoContext();
+    const video = activeCtx?.video || null;
+
+    if (video && video.isConnected) {
+      isApplyingSpeed = true;
+      lastProgrammaticSpeedAt = Date.now();
+      lastSpeedMenuClickAt = Date.now();
+      try {
+        if (Math.abs(video.playbackRate - targetRate) > 0.01) {
+          video.playbackRate = targetRate;
+        }
+        if (isMatchingWindowPlayer(video)) {
+          try {
+            if (Math.abs((window.player.playbackRate || 1) - targetRate) > 0.01) {
+              window.player.playbackRate = targetRate;
+            }
+          } catch (_) {}
+        }
+
+        if (activeCtx.playerRoot) {
+          clearSlideSpeedClickCache(activeCtx.sig);
+          const items = activeCtx.playerRoot.querySelectorAll(
+            '.xgplayer-playratio-item[data-id], .douyin-player-playratio-item[data-id]'
+          );
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const val = parseFloat(item.getAttribute('data-id'));
+            if (Number.isFinite(val) && Math.abs(val - targetRate) < 0.01) {
+              appliedSpeedClickSet.add(`${activeCtx.sig}|${targetRate}`);
+              if (!item.classList.contains('select')) {
+                item.click();
+              }
+              break;
+            }
+          }
+        }
+      } finally {
+        isApplyingSpeed = false;
+      }
+      if (appliedSpeedClickSet.size > 160) appliedSpeedClickSet.clear();
+    }
+
+    if (opts.persist !== false && v2.getPref('rememberSpeed')) {
+      const curPref = Number(v2.getPref('defaultSpeed')) || 1.0;
+      if (Math.abs(targetRate - curPref) > 0.01) {
+        v2.setPref('defaultSpeed', targetRate);
+      }
+    }
+
+    syncSpeedDockButton(activeCtx, targetRate);
+
+    if (opts.showHud !== false) {
+      v2.showCornerHud(`播放倍速 ${formatRate(targetRate)}x`, 1200, {
+        anchorVideo: video || undefined,
+      });
+    }
+
+    return { ok: !!video, rate: targetRate };
+  }
+
+  function cycleQuickSpeed() {
+    const ctx = getActiveVideoContext();
+    const curRate = getCurrentDisplayRate(ctx);
+    const nextRate = getNextCycleSpeed(curRate);
+    return applySpeed(nextRate, { ctx, persist: true, showHud: true });
+  }
+
+  function resetQuickSpeed() {
+    const ctx = getActiveVideoContext();
+    return applySpeed(1.0, { ctx, persist: true, showHud: true });
+  }
+
+  function getBottomDockElement() {
+    try {
+      const byZone = v2.dock?.getElement?.('bottom');
+      if (byZone && byZone.isConnected) return byZone;
+    } catch (_) {}
+    const byId = document.getElementById('dy-cc-dock-bottom');
+    if (byId && byId.isConnected) return byId;
+    try {
+      const btn = document.querySelector('.dy-cc-dock [data-dock-id="quick-speed"]');
+      if (btn) {
+        const host = btn.closest('.dy-cc-dock');
+        if (host && host.isConnected) return host;
+      }
+      const fallback = v2.dock?.getElement?.();
+      if (fallback && fallback.isConnected) return fallback;
+    } catch (_) {}
+    return null;
+  }
+
+  function ensureSpeedContextMenuBound() {
+    const dockEl = getBottomDockElement();
+    if (!dockEl || dockEl.dataset.dyPlayerSpeedCtxBound) return;
+    dockEl.dataset.dyPlayerSpeedCtxBound = '1';
+    dockEl.addEventListener('contextmenu', (e) => {
+      const speedBtn =
+        e.target instanceof Element ? e.target.closest('[data-dock-id="quick-speed"]') : null;
+      if (speedBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetQuickSpeed();
+      }
+    });
+  }
+
+  function syncSpeedDockButton(ctx = null, rateOverride = null) {
+    if (!v2.dock?.registerButton) return;
+    const activeCtx = ctx || getActiveVideoContext();
+    const hasVideo = !!(activeCtx?.video && activeCtx.video.isConnected);
+    const shouldHide = !hasVideo;
+    const rate =
+      Number.isFinite(rateOverride) && rateOverride > 0
+        ? Math.round(rateOverride * 100) / 100
+        : getCurrentDisplayRate(activeCtx);
+    const label = `${formatRate(rate)}x`;
+    const isActive = Math.abs(rate - 1.0) > 0.01;
+    const title = holdState.active
+      ? `临时倍速 ${label}（松手恢复）`
+      : `当前倍速 ${label} · 左键切换倍速 (1.0x→1.25x→1.5x→2.0x) · 右键重置 1.0x`;
+
+    if (!speedDockRegistered) {
+      speedDockRegistered = true;
+      lastSpeedDockState.hidden = shouldHide;
+      lastSpeedDockState.label = label;
+      lastSpeedDockState.active = isActive;
+      lastSpeedDockState.title = title;
+      v2.dock.registerButton({
+        id: 'quick-speed',
+        icon: resolveDockIcon('speed', ['M2.5 5 7 8l-4.5 3V5ZM8.5 5 13 8l-4.5 3V5Z']),
+        label,
+        title,
+        order: 220,
+        group: 'player',
+        zone: 'bottom',
+        active: isActive,
+        accent: 'blue',
+        hidden: shouldHide,
+        onClick: () => cycleQuickSpeed(),
+      });
+      ensureSpeedContextMenuBound();
+      return;
+    }
+
+    ensureSpeedContextMenuBound();
+    if (
+      shouldHide !== lastSpeedDockState.hidden ||
+      label !== lastSpeedDockState.label ||
+      isActive !== lastSpeedDockState.active ||
+      title !== lastSpeedDockState.title
+    ) {
+      lastSpeedDockState.hidden = shouldHide;
+      lastSpeedDockState.label = label;
+      lastSpeedDockState.active = isActive;
+      lastSpeedDockState.title = title;
+      v2.dock.updateButton('quick-speed', {
+        hidden: shouldHide,
+        label,
+        active: isActive,
+        title,
+      });
+    }
+  }
+
   function syncCaptureDockButton(ctx = null) {
+    if (!v2.dock?.registerButton) return;
     const enabled = !!v2.getPref('frameCaptureEnabled');
     const activeCtx = ctx || getActiveVideoContext();
     const ready = !!(activeCtx?.video && activeCtx.video.readyState >= 2 && activeCtx.video.videoWidth > 0);
@@ -545,6 +811,7 @@
         title: '一键纯净截帧 (Alt+S)',
         order: 210,
         group: 'player',
+        zone: 'bottom',
         hidden: shouldHide,
         onClick: () => captureFrame(),
       });
@@ -845,18 +1112,24 @@
     const forceAll = !!opts.force;
     const ctx = getActiveVideoContext();
     syncCaptureDockButton(ctx);
-    if (!ctx) return { ok: false, reason: 'no_active_video' };
+    if (!ctx) {
+      syncSpeedDockButton(null);
+      return { ok: false, reason: 'no_active_video' };
+    }
 
     if (ctx.sig !== lastAppliedSlideSig) {
       lastAppliedSlideSig = ctx.sig;
       lastSlideChangeAt = Date.now();
     }
 
+    const speed = applySpeedPref(ctx, forceAll || !!opts.forceSpeed);
+    syncSpeedDockButton(ctx);
+
     return {
       ok: true,
       awemeId: ctx.awemeId,
       sig: ctx.sig,
-      speed: applySpeedPref(ctx, forceAll || !!opts.forceSpeed),
+      speed,
       clearScreen: applyClearScreenPref(ctx, forceAll || !!opts.forceClear),
       danmaku: applyDanmakuPref(ctx, forceAll || !!opts.forceDanmaku),
       clarity: applyClarityPref(ctx, forceAll || !!opts.forceClarity),
@@ -874,13 +1147,15 @@
     );
     if (speedItem && !isApplyingSpeed && !holdState.active) {
       lastSpeedMenuClickAt = Date.now();
-      if (v2.getPref('rememberSpeed')) {
-        const rate = parseFloat(speedItem.getAttribute('data-id'));
-        if (Number.isFinite(rate) && rate >= 0.5 && rate <= 3.0) {
+      const rate = parseFloat(speedItem.getAttribute('data-id'));
+      if (Number.isFinite(rate) && rate >= 0.5 && rate <= 3.0) {
+        if (v2.getPref('rememberSpeed')) {
           if (Math.abs(rate - (Number(v2.getPref('defaultSpeed')) || 1)) > 0.01) {
             v2.setPref('defaultSpeed', rate);
           }
         }
+        syncSpeedDockButton(null, rate);
+        setTimeout(() => syncSpeedDockButton(), 80);
       }
       return;
     }
@@ -924,13 +1199,17 @@
     const video = e.target;
     if (!(video instanceof HTMLVideoElement)) return;
     if (isApplyingSpeed || holdState.active) return;
+
+    const ctx = getActiveVideoContext();
+    if (!ctx || ctx.video !== video) return;
+
+    // Always keep quick-speed pill synced even if rememberSpeed is OFF
+    syncSpeedDockButton(ctx);
+
     if (Date.now() - lastProgrammaticSpeedAt < 250) return;
 
     const prefs = v2.getPrefs();
     if (!prefs.rememberSpeed) return;
-
-    const ctx = getActiveVideoContext();
-    if (!ctx || ctx.video !== video) return;
 
     const targetRate = Number(prefs.defaultSpeed) || 1.0;
 
@@ -946,7 +1225,10 @@
         speedReapplyCounts.set(ctx.sig, tries + 1);
         if (speedReapplyCounts.size > 160) speedReapplyCounts.clear();
         setTimeout(() => {
-          if (!holdState.active) applySpeedPref(ctx, false);
+          if (!holdState.active) {
+            applySpeedPref(ctx, false);
+            syncSpeedDockButton(ctx);
+          }
         }, 40);
       }
     }
@@ -1102,6 +1384,7 @@
       tone: 'accent',
       anchorVideo: video,
     });
+    syncSpeedDockButton(null, rate);
 
     return { ok: true, preRate: holdState.preRate, activeRate: rate };
   }
@@ -1133,6 +1416,7 @@
     }
 
     v2.hideCornerHud();
+    syncSpeedDockButton(null, restoredRate);
     return { ok: true, restoredRate };
   }
 
@@ -1573,6 +1857,7 @@
         attributeFilter: ['data-e2e', 'data-e2e-vid'],
       });
       syncCaptureDockButton();
+      syncSpeedDockButton();
       schedulePrefSync(300, false);
     };
 
@@ -1584,6 +1869,7 @@
       if (document.hidden) return;
       const ctx = getActiveVideoContext();
       syncCaptureDockButton(ctx);
+      syncSpeedDockButton(ctx);
       if (ctx) {
         if (ctx.sig !== lastAppliedSlideSig) {
           applyAllPrefs({ force: false });
@@ -1603,6 +1889,9 @@
 
   v2.playerTools = {
     captureFrame,
+    applySpeed,
+    cycleQuickSpeed,
+    resetQuickSpeed,
     applyAllPrefs,
     getTrueDuration,
     stepFrame,
