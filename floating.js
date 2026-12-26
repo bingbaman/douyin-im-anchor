@@ -232,6 +232,7 @@
       this.lastTailKey = '';
       this.lastRecalledCount = 0;
       this.lastOpponentName = '';
+      this.lastRecordedFriendKey = '';
       this.lastRenderedTs = 0;
       this.renderedIds = [];
       this.unreadCount = 0;
@@ -1255,6 +1256,18 @@
 
       const op = getOpponentMeta(list);
       this.lastOpponentName = op.name;
+      const friendKey = `${convId}|${op.name || ''}|${op.avatar || ''}`;
+      if (op.name && op.name !== '私信' && friendKey !== this.lastRecordedFriendKey) {
+        this.lastRecordedFriendKey = friendKey;
+        try {
+          API.v2?.recordRecentFriend?.({
+            convId,
+            name: op.name,
+            avatar: op.avatar || '',
+            updatedAt: Date.now(),
+          });
+        } catch (_) {}
+      }
       title.textContent = op.name ? `最新 · ${op.name}` : '最新消息';
       if (op.avatar) {
         if (avatar.src !== op.avatar) avatar.src = op.avatar;
@@ -1673,6 +1686,51 @@
   API.closeFloating = () => ensureFloat().close();
   API.isFloatingOpen = () => !!(floatInstance && floatInstance.state.open);
   API.getFloating = () => ensureFloat();
+  API.getOpponentMeta = (list) => getOpponentMeta(list || API.getPrimaryList?.());
+  API.getCurrentConversationMeta = () => {
+    const list = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
+    if (!list) return null;
+    const convId = API.getInternals?.(list)?.convId || '';
+    const op = getOpponentMeta(list);
+    if (!op.name || op.name === '私信') return null;
+    return { convId: convId || `name:${op.name}`, name: op.name, avatar: op.avatar || '' };
+  };
+  API.recordConversationFromList = (list, convId) => {
+    try {
+      const target = list || API.getPrimaryList?.();
+      if (!target) return false;
+      const op = getOpponentMeta(target);
+      if (!op.name || op.name === '私信') return false;
+      return !!API.v2?.recordRecentFriend?.({
+        convId: convId || API.getInternals?.(target)?.convId || `name:${op.name}`,
+        name: op.name,
+        avatar: op.avatar || '',
+        updatedAt: Date.now(),
+      });
+    } catch (_) {
+      return false;
+    }
+  };
+  API.getRecentFriends = () => (API.v2?.getRecentFriends ? API.v2.getRecentFriends() : []);
+  API.replyToMessageInFloat = (msg, opponentName) => {
+    if (!msg) return false;
+    const fl = ensureFloat();
+    if (!fl.state.open) {
+      fl.open();
+    } else {
+      if (fl.state.collapsed) fl.setCollapsed(false);
+      fl.pollOnce(false, false);
+    }
+    const list = API.getPrimaryList ? API.getPrimaryList() : null;
+    const opName = opponentName || fl.lastOpponentName || (list ? getOpponentMeta(list).name : '') || '对方';
+    fl.setReplyTarget(msg, opName);
+    setTimeout(() => {
+      try {
+        fl.el?.input?.focus();
+      } catch (_) {}
+    }, 40);
+    return true;
+  };
 
   const initState = loadFloatState();
   if (initState.open) {

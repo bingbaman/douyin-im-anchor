@@ -359,6 +359,8 @@
       path.setAttribute('d', 'M8 3v10m0 0-3.5-3.5M8 13l3.5-3.5');
     } else if (type === 'float') {
       path.setAttribute('d', 'M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1ZM8.5 7.5h4v3h-4z');
+    } else if (type === 'settings') {
+      path.setAttribute('d', 'M8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2ZM8 2v1.2M8 12.8V14M2 8h1.2M12.8 8H14M3.7 3.7l.9.9M11.4 11.4l.9.9M12.3 3.7l-.9.9M4.6 11.4l-.9.9');
     }
     svg.appendChild(path);
     return svg;
@@ -398,6 +400,7 @@
         lockEnabled: null,
         isPinned: null,
         isFloatOpen: null,
+        isSettingsOpen: null,
         showDown: null,
         showReturn: null,
         returnLabel: null,
@@ -409,6 +412,11 @@
       this.mountUI();
       this.bindEvents();
       this.scheduleUiSync();
+      setTimeout(() => {
+        if (!this.destroyed && this.list.isConnected) {
+          this.notifyConversationMeta();
+        }
+      }, 120);
     }
 
     scheduleDetachCheck() {
@@ -449,7 +457,14 @@
       const next = getInternals(this.list).convId;
       if (next && next !== this.convId) {
         this.convId = next;
+        this.notifyConversationMeta();
       }
+    }
+
+    notifyConversationMeta() {
+      try {
+        window.__DY_IM_ANCHOR_V1__?.recordConversationFromList?.(this.list, this.convId);
+      } catch (_) {}
     }
 
     withBypass(fn) {
@@ -936,7 +951,18 @@
         this.jumpToBottomByUser();
       });
 
-      toolbar.append(lockBtn, pinBtn, floatBtn, downBtn);
+      const settingsBtn = document.createElement('button');
+      settingsBtn.type = 'button';
+      settingsBtn.className = 'dy-im-anchor-btn';
+      settingsBtn.dataset.dyAction = 'settings';
+      settingsBtn.title = '打开抖音聊天伴侣设置中心（v2.0）';
+      settingsBtn.append(createSvgIcon('settings'), document.createTextNode('设置'));
+      settingsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.__DY_IM_ANCHOR_V1__?.v2?.toggleSettings?.();
+      });
+
+      toolbar.append(lockBtn, pinBtn, floatBtn, downBtn, settingsBtn);
 
       const returnWrap = document.createElement('div');
       returnWrap.className = 'dy-im-anchor-return-wrap';
@@ -993,6 +1019,7 @@
         pinBtn,
         floatBtn,
         downBtn,
+        settingsBtn,
         returnWrap,
         returnMain,
         returnLabel,
@@ -1110,6 +1137,12 @@
       if (cache.isFloatOpen !== isFloatOpen) {
         cache.isFloatOpen = isFloatOpen;
         this.ui.floatBtn.classList.toggle('is-on', isFloatOpen);
+      }
+
+      const isSettingsOpen = !!window.__DY_IM_ANCHOR_V1__?.v2?.isSettingsOpen?.();
+      if (cache.isSettingsOpen !== isSettingsOpen && this.ui.settingsBtn) {
+        cache.isSettingsOpen = isSettingsOpen;
+        this.ui.settingsBtn.classList.toggle('is-on', isSettingsOpen);
       }
 
       const showDown = dist >= 140;
@@ -1445,7 +1478,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '1.2.3',
+    version: '2.0.0',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
     getPrimaryList: getPrimaryMessageList,
@@ -1455,6 +1488,37 @@
       return list ? attachedLists.get(list) || null : null;
     },
     getInternals: (list) => getInternals(list || getPrimaryMessageList()),
+    findMessageElementInDom: (listOrAnchor, maybeAnchor) => {
+      if (maybeAnchor !== undefined) {
+        return findMessageElementInDom(listOrAnchor || getPrimaryMessageList(), maybeAnchor);
+      }
+      const list = getPrimaryMessageList();
+      return list ? findMessageElementInDom(list, listOrAnchor) : null;
+    },
+    extractAnchorFromElement: (listOrEl, maybeEl, source = 'api', pinned = false) => {
+      if (listOrEl instanceof Element && maybeEl instanceof Element) {
+        return extractAnchorFromElement(listOrEl, maybeEl, source, pinned);
+      }
+      const list = getPrimaryMessageList();
+      return list ? extractAnchorFromElement(list, listOrEl, typeof maybeEl === 'string' ? maybeEl : source, pinned) : null;
+    },
+    scrollToMessageId: async (clientId, opts = {}) => {
+      if (!clientId) return null;
+      const list = getPrimaryMessageList();
+      const ctrl = list ? attachedLists.get(list) : null;
+      if (!list || !ctrl) return null;
+      const { syProps } = getInternals(list);
+      const serverId = opts.serverId || findServerIdForElement(null, syProps, String(clientId));
+      const anchor = {
+        clientId: String(clientId),
+        serverId: serverId ? String(serverId) : null,
+        viewportOffsetTop: typeof opts.viewportOffsetTop === 'number' ? opts.viewportOffsetTop : 180,
+        distFromBottom: 0,
+      };
+      await ctrl.restoreAnchor(anchor, opts);
+      return findMessageElementInDom(list, anchor);
+    },
+    flashHighlight,
     syncAllToolbars: () => {
       for (const ctrl of activeControllers) {
         if (!ctrl.destroyed) ctrl.scheduleUiSync();

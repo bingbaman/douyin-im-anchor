@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "抖音聊天伴侣",
-  "version": "1.2.3",
-  "description": "抖音网页版私信防跳底、一键回到上次浏览位置，外加独立最新消息悬浮窗。",
+  "version": "2.0.0",
+  "description": "抖音网页版私信防跳底与独立悬浮窗，支持好友视频已看标记、队列连播、一键引用回复、纯净截帧、快转常用好友及刷片增强。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -23,7 +23,7 @@
         "https://douyin.com/*",
         "https://chat.douyin.com/*"
       ],
-      "css": ["styles.css"],
+      "css": ["styles.css", "video.css"],
       "js": ["bridge.js"],
       "run_at": "document_idle"
     },
@@ -33,7 +33,14 @@
         "https://douyin.com/*",
         "https://chat.douyin.com/*"
       ],
-      "js": ["content.js", "floating.js"],
+      "js": [
+        "content.js",
+        "floating.js",
+        "video-prefs.js",
+        "chat-video.js",
+        "feed-enhance.js",
+        "player-tools.js"
+      ],
       "world": "MAIN",
       "run_at": "document_idle"
     }

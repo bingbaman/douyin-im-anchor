@@ -7,7 +7,7 @@
     body {
       margin: 0;
       padding: 14px 16px;
-      width: 280px;
+      width: 312px;
       background: #161823;
       color: #f1f1f2;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -15,12 +15,12 @@
       line-height: 1.55;
     }
     h1 {
-      margin: 0 0 8px;
-      font-size: 14px;
+      margin: 0 0 4px;
+      font-size: 14.5px;
       font-weight: 600;
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
       color: #ffffff;
     }
     .dot {
@@ -28,21 +28,42 @@
       height: 8px;
       border-radius: 50%;
       background: #fe2c55;
+      box-shadow: 0 0 8px rgba(254, 44, 85, 0.7);
       display: inline-block;
     }
+    .ver {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(254, 44, 85, 0.22);
+      border: 1px solid rgba(254, 44, 85, 0.4);
+      color: #ff8ca1;
+    }
+    .sub {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.55);
+      margin-bottom: 9px;
+    }
     .card {
-      background: rgba(255, 255, 255, 0.06);
+      background: rgba(255, 255, 255, 0.055);
       border: 1px solid rgba(255, 255, 255, 0.09);
-      border-radius: 10px;
-      padding: 10px 12px;
+      border-radius: 11px;
+      padding: 9px 12px;
       margin-top: 8px;
+    }
+    .card-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #ff8ca1;
+      margin-bottom: 6px;
     }
     ul {
       margin: 0;
-      padding-left: 16px;
+      padding-left: 15px;
     }
     li {
-      margin-bottom: 6px;
+      margin-bottom: 5px;
       color: rgba(255, 255, 255, 0.84);
     }
     li:last-child {
@@ -51,23 +72,45 @@
     b {
       color: #ffffff;
     }
+    .tip {
+      margin-top: 9px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(37, 244, 238, 0.08);
+      border: 1px solid rgba(37, 244, 238, 0.2);
+      color: rgba(255, 255, 255, 0.85);
+      font-size: 11.5px;
+    }
     .foot {
-      margin-top: 10px;
+      margin-top: 9px;
       font-size: 11px;
       color: rgba(255, 255, 255, 0.45);
     }
   </style>
 </head>
 <body>
-  <h1><span class="dot"></span>抖音聊天伴侣 v1.2</h1>
+  <h1><span class="dot"></span>抖音聊天伴侣 <span class="ver">v2.0</span></h1>
+  <div class="sub">私信防跳底 · 聊天刷视频 · 刷片增强</div>
+
   <div class="card">
+    <div class="card-title">私信与聊天刷视频</div>
     <ul>
-      <li><b>防跳底</b>：默认开启，点开不同视频、转发评论或右键回复时，聊天列表停在原处不拉回底部。</li>
-      <li><b>回到上次位置</b>：去底部看过新消息或切好友回来后，点底部胶囊直接跳回刚才那条并高亮。</li>
-      <li><b>钉锚点</b>：右上角点「钉锚点」固定某条消息，继续翻看也不会被覆盖。</li>
-      <li><b>悬浮窗</b>：点「悬浮」打开独立小窗，八向自由缩放自适应布局；失焦自动变淡、悬停/点击恢复高亮；右键任意消息可引用回复，点标题栏 ⧉ 可弹成桌面置顶小窗。</li>
+      <li><b>防跳底 & 悬浮窗</b>：私信列表不跳底、支持钉锚点与一键返回；独立悬浮窗支持右键引用回复和桌面画中画置顶。</li>
+      <li><b>已看标记 & 队列连播</b>：好友分享的视频自动显示「已看」角标，支持上一条 / 下一条连续刷完。</li>
+      <li><b>引用回复 · 截帧 · 快转</b>：一键引用当前视频开聊、纯净原帧复制剪贴板、快速转发给置顶/常聊好友。</li>
     </ul>
   </div>
-  <div class="foot">仅在 douyin.com 本地运行，不联网、不收集数据。</div>
+
+  <div class="card">
+    <div class="card-title">刷片与播放器增强</div>
+    <ul>
+      <li><b>自动跳过 & 连播</b>：按需跳过直播间与广告，播完自动切下一条（看评论/打字自动暂缓）。</li>
+      <li><b>偏好自动记忆</b>：记忆倍速、清屏、弹幕、清晰度及切标签页行为（暂停或后台续播）。</li>
+      <li><b>快捷操控 & 轻净化</b>：长按倍速、滚轮调音量、暂停 <code>,</code>/<code>.</code> 逐帧微调，并可隐藏下载提示等冗余挂件。</li>
+    </ul>
+  </div>
+
+  <div class="tip">在抖音私信工具栏或视频上方点击「设置」图标，即可随时打开完整控制中心。</div>
+  <div class="foot">仅在 douyin.com 本地运行，不联网、不收集任何数据。</div>
 </body>
 </html>
