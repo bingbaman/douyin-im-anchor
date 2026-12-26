@@ -9,20 +9,23 @@
   // Constants & State
   // =========================================================
 
-  const AWEME_ID_RE = /^\d{15,22}$/;
-  const VIDEO_CLASS_ID_RE = /\bvideo_(\d{15,22})\b/;
-  const CLARITY_ID_RE = /playclarity-setting-unique-(\d{15,22})-/;
   const AD_LEAF_TEXT_RE = /^(广告|赞助|购物|小黄车)$/;
 
   const SKIP_SETTLE_DELAY_MS = 180;
   const SKIP_SAME_SLIDE_COOLDOWN_MS = 1800;
+  const SAME_SLIDE_STUCK_WINDOW_MS = 4000;
   const CIRCUIT_WINDOW_MS = 6000;
   const CIRCUIT_MAX_SKIPS = 5;
   const CIRCUIT_PAUSE_MS = 10000;
   const AUTO_NEXT_GLOBAL_COOLDOWN_MS = 1400;
   const AUTO_NEXT_SLIDE_COOLDOWN_MS = 10000;
+  const ACTIVE_TYPING_WINDOW_MS = 3500;
+  const OVERLAY_HOVER_SELECTOR =
+    '[data-inuser], xg-controls, .douyin-player-controls-inner, [data-e2e="video-player-share"], [data-e2e="im-dialog"]';
 
-  let cachedFiberKey = '';
+  // Stable fallback key for slides lacking awemeId / liveKey / fiber index
+  const fallbackSlideKeys = new WeakMap();
+  let anonSlideSeq = 0;
 
   // Feature 6 state
   const skipStats = { total: 0, live: 0, ad: 0, shop: 0 };
@@ -36,6 +39,7 @@
   const recentSkippedKeys = [];
   let lastNormalSlideKey = '';
   let lastNormalSlideSince = 0;
+  let lastObservedSlideIndex = null;
   let undoGraceUntil = 0;
   let pendingUndoRecordSlide = false;
   const suppressedSlideKeys = new Map(); // slideKey -> expiresAt
@@ -47,19 +51,24 @@
   let trackedMaxTime = 0;
   let trackedLastTime = 0;
   let lastSeekingAt = 0;
+  let lastUserScrubAt = 0;
+  let lastTypingActivityAt = 0;
   let lastMaxSecEvalAt = 0;
   let lastAutoNextGlobalAt = 0;
   let maxSecTriggeredKey = '';
   const advancedSlideTimes = new Map(); // slideKey -> timestamp
   const stayOnLongSlideKeys = new Set(); // slideKey user chose "留下来看"
 
-  // Shared UI / observer state
+  // Shared UI / dynamic subscription state
   let isHoveringOverlay = false;
   let lastHoveredOverlayEl = null;
   let inspectTimer = 0;
-  let heartbeatTimer = 0;
-  let rootObserver = null;
   let dockPillsRegistered = false;
+  let autoNextListenersAttached = false;
+  let autoNextMediaUnsubs = [];
+  let skipNavListenersAttached = false;
+  let typingTrackAttached = false;
+  let busDomMutUnsub = null;
   const lastDockPillState = {
     hidden: null,
     autoNext: null,
@@ -68,76 +77,54 @@
   };
 
   // =========================================================
-  // React Fiber & DOM Helpers
+  // Shared v2 Helpers & Slide Discovery
   // =========================================================
 
-  function getReactFiber(el) {
-    if (!el) return null;
-    if (typeof API.getReactFiber === 'function') {
-      try {
-        const res = API.getReactFiber(el);
-        if (res) return res;
-      } catch (_) {}
-    }
-    try {
-      if (cachedFiberKey && cachedFiberKey in el) return el[cachedFiberKey];
-      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-      if (key) {
-        cachedFiberKey = key;
-        return el[key];
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  function isValidAwemeId(val) {
-    if (val === null || val === undefined) return false;
-    return AWEME_ID_RE.test(String(val).trim());
-  }
-
-  function isElementVisible(el, minSize = 10) {
-    if (!el || !el.isConnected) return false;
-    try {
-      const r = el.getBoundingClientRect();
-      if (r.width < minSize || r.height < minSize) return false;
-      const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.02) {
-        return false;
-      }
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function isInsideModal(el) {
-    if (!el || typeof el.closest !== 'function') return false;
-    return !!el.closest('[data-e2e="modal-video-container"], .modalPlayer');
+  function getPrefsFast() {
+    return typeof v2.getPrefsReadonly === 'function' ? v2.getPrefsReadonly() : v2.getPrefs();
   }
 
   function isImModalOpen() {
-    const modals = document.querySelectorAll('[data-e2e="modal-video-container"], .modalPlayer');
-    for (let i = 0; i < modals.length; i++) {
-      if (isElementVisible(modals[i], 50)) return true;
-    }
-    return false;
+    return !!v2.getModalRoot();
   }
 
-  function getMainSlideList() {
+  function isActivelyTyping() {
+    if (!v2.isTypingElement()) return false;
+    return Date.now() - lastTypingActivityAt < ACTIVE_TYPING_WINDOW_MS;
+  }
+
+  function getStableFallbackKey(node) {
+    if (!node) return '';
+    let key = fallbackSlideKeys.get(node);
+    if (!key) {
+      key = `el:${++anonSlideSeq}`;
+      fallbackSlideKeys.set(node, key);
+    }
+    return key;
+  }
+
+  function getMainSlideList(snap = null) {
+    if (snap) {
+      return snap.isModal ? null : (snap.slideList || null);
+    }
+    if (v2.bus?.getSnapshot) {
+      const s = v2.bus.getSnapshot({ maxAgeMs: 120 });
+      return s.isModal ? null : (s.slideList || null);
+    }
     if (isImModalOpen()) return null;
     const candidates = document.querySelectorAll(
       '[data-e2e="slideList"][data-active="true"], #slidelist.recommend-slidelist, [data-e2e="slideList"]'
     );
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
-      if (isInsideModal(el)) continue;
-      if (isElementVisible(el, 120)) return el;
+      if (v2.isInsideModal(el)) continue;
+      if (v2.isElementVisible(el, 120)) return el;
     }
     return null;
   }
 
   function extractFiberSlideMeta(el) {
-    let f = getReactFiber(el);
+    let f = v2.getReactFiber(el);
     let activeIndex = null;
     let currentIndex = null;
     let slideData = null;
@@ -174,42 +161,12 @@
   }
 
   function extractAwemeIdFromSlide(slideEl, slideData, videoEl) {
-    // 1. Fiber slideData
-    if (slideData && typeof slideData === 'object') {
-      const direct = slideData.awemeId || slideData.aweme_id || slideData.itemId || slideData.item_id;
-      if (isValidAwemeId(direct)) return String(direct).trim();
-    }
-
-    // 2. Active slide DOM attributes & semantic classes
-    if (slideEl && slideEl.isConnected) {
-      const activeVidNode = slideEl.querySelector('[data-e2e="feed-active-video"][data-e2e-vid]');
-      if (activeVidNode) {
-        const v = activeVidNode.getAttribute('data-e2e-vid');
-        if (isValidAwemeId(v)) return v.trim();
-      }
-      const infoNode = slideEl.querySelector('[data-e2e="video-info"][data-e2e-aweme-id], [data-aweme-id]');
-      if (infoNode) {
-        const v = infoNode.getAttribute('data-e2e-aweme-id') || infoNode.getAttribute('data-aweme-id');
-        if (isValidAwemeId(v)) return v.trim();
-      }
-      const vidClassHost = slideEl.querySelector('#sliderVideo, .basePlayerContainer, [class*="video_"]');
-      if (vidClassHost && typeof vidClassHost.className === 'string') {
-        const m = vidClassHost.className.match(VIDEO_CLASS_ID_RE);
-        if (m && isValidAwemeId(m[1])) return m[1];
-      }
-      const clarityHost = slideEl.querySelector('[class*="playclarity-setting-unique-"]');
-      if (clarityHost && typeof clarityHost.className === 'string') {
-        const m = clarityHost.className.match(CLARITY_ID_RE);
-        if (m && isValidAwemeId(m[1])) return m[1];
-      }
-    }
-
-    // 3. Shared v2 extractor fallback
+    const fromScope = v2.extractAwemeIdFromScope(slideEl, { slideData });
+    if (v2.isValidAwemeId(fromScope)) return fromScope;
     if (videoEl) {
       const viaV2 = v2.extractAwemeId(videoEl);
-      if (isValidAwemeId(viaV2)) return viaV2;
+      if (v2.isValidAwemeId(viaV2)) return viaV2;
     }
-
     return null;
   }
 
@@ -245,8 +202,8 @@
     return null;
   }
 
-  function getActiveFeedSlide() {
-    const slideList = getMainSlideList();
+  function getActiveFeedSlide(snap = null) {
+    const slideList = getMainSlideList(snap);
     if (!slideList) return null;
 
     const items = slideList.querySelectorAll('[data-e2e="feed-item"]');
@@ -256,7 +213,7 @@
 
     for (let i = 0; i < items.length; i++) {
       const slideEl = items[i];
-      if (!slideEl.isConnected || isInsideModal(slideEl)) continue;
+      if (!slideEl.isConnected || v2.isInsideModal(slideEl)) continue;
       const r = slideEl.getBoundingClientRect();
       if (r.height < 120 || r.bottom <= 60 || r.top >= vh - 60) continue;
 
@@ -293,6 +250,9 @@
         if (activeIndex === null) activeIndex = innerMeta.activeIndex;
         if (currentIndex === null) currentIndex = innerMeta.currentIndex;
       }
+      if (!slideData) {
+        slideData = v2.findFiberItem(inner || best.slideEl, { steps: 16 });
+      }
     }
 
     const videoEl = findActiveSlideVideo(best.slideEl);
@@ -302,7 +262,8 @@
       awemeId ||
       liveKey ||
       (currentIndex !== null ? `idx:${currentIndex}` : '') ||
-      (activeIndex !== null ? `act:${activeIndex}` : '');
+      (activeIndex !== null ? `act:${activeIndex}` : '') ||
+      getStableFallbackKey(videoEl || best.slideEl);
 
     return {
       slideList,
@@ -351,7 +312,7 @@
     ].filter(Boolean);
 
     for (let s = 0; s < startNodes.length; s++) {
-      let f = getReactFiber(startNodes[s]);
+      let f = v2.getReactFiber(startNodes[s]);
       for (let step = 0; step < 28 && f; step++, f = f.return) {
         const p = f.memoizedProps;
         if (p && typeof p[propName] === 'function') {
@@ -420,7 +381,7 @@
     const sel = direction === 'prev' ? '.xgplayer-playswitch-prev' : '.xgplayer-playswitch-next';
     const btns = document.querySelectorAll(sel);
     for (let i = 0; i < btns.length; i++) {
-      if (!isInsideModal(btns[i]) && isElementVisible(btns[i], 8)) {
+      if (!v2.isInsideModal(btns[i]) && v2.isElementVisible(btns[i], 8)) {
         btns[i].click();
         return { ok: true, method: 'switch_button' };
       }
@@ -454,7 +415,7 @@
       const liveNode = slideInfo.slideEl.querySelector(
         '[data-e2e="feed-live"], .LivePlayer_Preview, [class*="LivePlayer_Preview"]'
       );
-      if (liveNode && isElementVisible(liveNode, 60)) {
+      if (liveNode && v2.isElementVisible(liveNode, 60)) {
         return { isLive: true, reason: 'dom:feed-live' };
       }
     }
@@ -500,7 +461,7 @@
     const searchRoot = videoInfo ? videoInfo.parentElement || videoInfo : slideInfo.slideEl;
 
     const explicitAdTag = searchRoot.querySelector('[data-e2e="video-ad-tag"], [data-e2e="ad-tag"]');
-    if (explicitAdTag && isElementVisible(explicitAdTag, 4)) {
+    if (explicitAdTag && v2.isElementVisible(explicitAdTag, 4)) {
       return { isAd: true, kind: 'ad', reason: 'dom:ad-tag' };
     }
 
@@ -610,6 +571,28 @@
     });
   }
 
+  function markManualBackwardNav() {
+    const now = Date.now();
+    const hasRecent = recentSkippedKeys.some((item) => now - item.at < 15000);
+    if (!hasRecent && (!lastSkippedSlideKey || now - lastSkippedAt >= 15000)) return;
+    for (let i = 0; i < recentSkippedKeys.length; i++) {
+      if (now - recentSkippedKeys[i].at < 15000) {
+        suppressSlideKey(recentSkippedKeys[i].key);
+      }
+    }
+    if (lastSkippedSlideKey && now - lastSkippedAt < 15000) {
+      suppressSlideKey(lastSkippedSlideKey);
+    }
+    undoGraceUntil = now + 1500;
+    pendingUndoRecordSlide = true;
+    setTimeout(() => {
+      if (!pendingUndoRecordSlide) return;
+      pendingUndoRecordSlide = false;
+      const landed = getActiveFeedSlide();
+      if (landed?.slideKey) suppressSlideKey(landed.slideKey);
+    }, 360);
+  }
+
   function skipCurrent(reason = 'manual', slideInfo = null) {
     const info = slideInfo || getActiveFeedSlide();
     if (!info) return { ok: false, reason: 'no_main_feed' };
@@ -618,7 +601,11 @@
     if (!nav.ok) return { ok: false, reason: nav.method };
 
     const now = Date.now();
-    const isSameAsLast = !!info.slideKey && info.slideKey === lastSkippedSlideKey;
+    // Only count as stuck-slide when re-hitting the same slide within 4s (not returning minutes later)
+    const isSameAsLast =
+      !!info.slideKey &&
+      info.slideKey === lastSkippedSlideKey &&
+      now - lastSkippedAt < SAME_SLIDE_STUCK_WINDOW_MS;
     sameSlideSkipCount = isSameAsLast ? sameSlideSkipCount + 1 : 1;
     lastSkippedSlideKey = info.slideKey;
     lastSkippedAt = now;
@@ -681,10 +668,24 @@
   }
 
   function evaluateSkipOnSlide(slideInfo) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.skipLive && !prefs.skipAds) return false;
     if (!slideInfo) return false;
-    if (document.hidden || isImModalOpen() || v2.isSettingsOpen() || v2.isTypingElement()) return false;
+
+    // Detect any backward navigation by index drop (covers wheel, touch swipe, prev button, etc.)
+    const obsIdx =
+      typeof slideInfo.currentIndex === 'number'
+        ? slideInfo.currentIndex
+        : (typeof slideInfo.activeIndex === 'number' ? slideInfo.activeIndex : null);
+    if (obsIdx !== null) {
+      if (lastObservedSlideIndex !== null && obsIdx < lastObservedSlideIndex) {
+        if (slideInfo.slideKey) suppressSlideKey(slideInfo.slideKey);
+        markManualBackwardNav();
+      }
+      lastObservedSlideIndex = obsIdx;
+    }
+
+    if (document.hidden || isImModalOpen() || v2.isSettingsOpen() || isActivelyTyping()) return false;
 
     const now = Date.now();
     pruneSuppressedKeys(now);
@@ -732,7 +733,7 @@
     const nodes = scope.querySelectorAll('[data-e2e="video-player-auto-play"]');
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
-      if (isInsideModal(el)) continue;
+      if (v2.isInsideModal(el)) continue;
       const state = el.getAttribute('data-e2e-state');
       if (state) {
         return state !== 'video-player-no-auto-play';
@@ -744,49 +745,6 @@
     return false;
   }
 
-  function isCommentDrawerOpen() {
-    // CRITICAL: when closed, [data-e2e="comment-list"] stays in DOM with rect.width === 23!
-    // MUST check rect.width > 120!
-    const targets = document.querySelectorAll(
-      '[data-e2e="comment-list"], #videoSideCard, #merge-all-comment-container'
-    );
-    for (let i = 0; i < targets.length; i++) {
-      const el = targets[i];
-      if (!el.isConnected || isInsideModal(el)) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) {
-        const cs = getComputedStyle(el);
-        if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  function getTrueDuration(video, slideData) {
-    if (video && Number.isFinite(video.duration) && video.duration > 0) {
-      return video.duration;
-    }
-    try {
-      const p = window.player;
-      if (p && (!video || !p.video || p.video === video)) {
-        if (Number.isFinite(p.duration) && p.duration > 0) return p.duration;
-      }
-    } catch (_) {}
-    const fiberMs = slideData?.video?.duration;
-    if (Number.isFinite(fiberMs) && fiberMs > 0) {
-      return fiberMs / 1000;
-    }
-    try {
-      if (video && video.seekable && video.seekable.length > 0) {
-        const end = video.seekable.end(video.seekable.length - 1);
-        if (Number.isFinite(end) && end > 0) return end;
-      }
-    } catch (_) {}
-    return 0;
-  }
-
   function clearHoverOverlay() {
     isHoveringOverlay = false;
     lastHoveredOverlayEl = null;
@@ -794,7 +752,13 @@
 
   function isActivelyHoveringOverlay() {
     if (!isHoveringOverlay) return false;
-    if (lastHoveredOverlayEl && !lastHoveredOverlayEl.isConnected) {
+    const el = lastHoveredOverlayEl;
+    if (!el || !el.isConnected) {
+      clearHoverOverlay();
+      return false;
+    }
+    // Clear stale hover gate once auto-hiding player controls fade out or cursor left element
+    if (!v2.isElementVisible(el, 8) || (typeof el.matches === 'function' && !el.matches(':hover'))) {
       clearHoverOverlay();
       return false;
     }
@@ -805,9 +769,9 @@
     if (isImModalOpen()) return 'modal_open';
     if (isNativeAutoPlayOn(slideInfo)) return 'native_autoplay_on';
     if (v2.isSettingsOpen()) return 'settings_open';
-    if (v2.isTypingElement()) return 'typing';
+    if (isActivelyTyping()) return 'typing';
     if (isActivelyHoveringOverlay()) return 'hovering_overlay';
-    if (isCommentDrawerOpen()) return 'comment_open';
+    if (v2.isCommentDrawerOpen({ excludeModal: true })) return 'comment_open';
     if (video && video.paused && !video.ended) return 'user_paused';
     return '';
   }
@@ -826,7 +790,7 @@
   function syncTrackerToActiveSlide(slideInfo) {
     const key = slideInfo?.slideKey || '';
     const video = slideInfo?.videoEl || null;
-    const dur = slideInfo ? getTrueDuration(video, slideInfo.slideData) : 0;
+    const dur = slideInfo && video ? v2.getVideoDuration(video, { slideData: slideInfo.slideData }) : 0;
     if (key !== currentTrackedKey || video !== currentTrackedVideo) {
       resetVideoTracker(key, video, dur);
     } else if (dur > 0 && trackedTrueDuration <= 0) {
@@ -846,7 +810,7 @@
 
   function performAutoNextAdvance(slideInfo, triggerKind, opts = {}) {
     const now = Date.now();
-    const key = slideInfo.slideKey || `anon:${now}`;
+    const key = slideInfo.slideKey || getStableFallbackKey(slideInfo.videoEl || slideInfo.slideEl);
     if (!canAutoAdvanceSlide(key)) return { ok: false, action: 'cooldown' };
 
     const nav = advanceMainFeed('next', slideInfo);
@@ -885,8 +849,13 @@
     return { ok: true, action: 'advanced', triggerKind, method: nav.method, slideKey: key };
   }
 
+  function getNearEndWindowSec(video) {
+    const rate = video && Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+    return Math.max(0.35, Math.min(1.5, rate * 0.42));
+  }
+
   function evaluateAutoNext(triggerEvent = 'check', eventVideo = null) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.autoNextFeed) return { ok: false, action: 'disabled' };
     if (isImModalOpen()) return { ok: false, action: 'modal_open' };
 
@@ -901,7 +870,7 @@
 
     const video = slideInfo.videoEl;
     const ct = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-    const trueDur = getTrueDuration(video, slideInfo.slideData);
+    const trueDur = v2.getVideoDuration(video, { slideData: slideInfo.slideData });
     const maxSec = Number(prefs.autoNextMaxSec) || 0;
     const slideKey = slideInfo.slideKey;
 
@@ -922,25 +891,30 @@
       return res;
     }
 
-    // 2. Completion detection: BOTH non-looping (`ended`) AND looping (`timeupdate` near-end / wrap-back)
+    // 2. Completion detection: non-looping (`ended`) AND looping (`near_end` scaled by rate / `loop_wrap`)
     let isCompleted = false;
     let completionKind = '';
+    const nearEndWindow = getNearEndWindowSec(video);
 
-    if (triggerEvent === 'ended' || video.ended) {
+    if (triggerEvent === 'loop_wrap') {
+      isCompleted = true;
+      completionKind = 'loop_wrap';
+    } else if (triggerEvent === 'ended' || video.ended) {
       if (trueDur <= 0 || ct >= Math.max(0.4, trueDur - 1.5) || trackedMaxTime >= Math.max(0.4, trueDur - 1.5)) {
         isCompleted = true;
         completionKind = 'ended';
       }
     } else if (trueDur >= 1.5) {
-      // Near end (e.g. looping player right before wrapping)
-      if (ct >= trueDur - 0.35 && trackedMaxTime >= Math.min(trueDur * 0.35, 1.0)) {
+      // Near end (playbackRate-scaled window so 1.5x–3.0x never jumps past it)
+      if (ct >= trueDur - nearEndWindow && trackedMaxTime >= Math.min(trueDur * 0.35, 1.0)) {
         isCompleted = true;
         completionKind = 'near_end';
       }
-      // Wrap-back from > 0.8 * trueDuration to < 1.5s (guarded against manual rewind/scrub via `seeking`)
+      // Wrap-back from > 0.75 * trueDuration to <= 1.5s (guarded against real manual scrub)
       else if (
         Date.now() - lastSeekingAt >= 1200 &&
-        trackedLastTime >= trueDur * 0.8 &&
+        Date.now() - lastUserScrubAt >= 1200 &&
+        trackedLastTime >= trueDur * 0.75 &&
         ct <= 1.5 &&
         trackedLastTime - ct >= Math.max(1.0, trueDur * 0.5)
       ) {
@@ -964,17 +938,16 @@
     return performAutoNextAdvance(slideInfo, completionKind);
   }
 
-  // Fast-path timeupdate handler: zero layout reads unless approaching completion or maxSec
-  function onDocumentTimeUpdate(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement)) return;
-    if (!v2.getPref('autoNextFeed')) return;
+  // Demand-attached timeupdate handler (only bound when autoNextFeed === true): zero layout reads unless near end/maxSec
+  function onDocumentTimeUpdate(video, _e, snap) {
+    const prefs = getPrefsFast();
+    if (!prefs.autoNextFeed) return;
 
-    // Fast bail if this isn't our tracked active video (let periodic/play sync set currentTrackedVideo)
     if (currentTrackedVideo && video !== currentTrackedVideo) return;
     if (!currentTrackedVideo) {
-      if (isInsideModal(video)) return;
-      const slideInfo = getActiveFeedSlide();
+      if (snap && (snap.isModal || (snap.video && snap.video !== video))) return;
+      if (v2.isInsideModal(video)) return;
+      const slideInfo = getActiveFeedSlide(snap);
       if (!slideInfo || slideInfo.videoEl !== video) return;
       syncTrackerToActiveSlide(slideInfo);
     }
@@ -982,19 +955,16 @@
     const ct = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const prevLast = trackedLastTime;
 
-    // Quick duration estimate without touching DOM/layout (includes cached MSE fiber duration)
     let quickDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-    if (!quickDur && window.player && (!window.player.video || window.player.video === video)) {
-      if (Number.isFinite(window.player.duration) && window.player.duration > 0) {
-        quickDur = window.player.duration;
-      }
-    }
     if (!quickDur && trackedTrueDuration > 0) {
       quickDur = trackedTrueDuration;
+    } else if (!quickDur && snap && snap.video === video) {
+      quickDur = snap.getTrueDuration();
+      if (quickDur > 0) trackedTrueDuration = quickDur;
     }
 
     const now = Date.now();
-    const maxSec = Number(v2.getPref('autoNextMaxSec')) || 0;
+    const maxSec = Number(prefs.autoNextMaxSec) || 0;
     const hitMaxSec =
       maxSec > 0 &&
       ct >= maxSec &&
@@ -1002,8 +972,14 @@
       !stayOnLongSlideKeys.has(currentTrackedKey) &&
       maxSecTriggeredKey !== currentTrackedKey &&
       now - lastMaxSecEvalAt >= 900;
-    const nearEnd = quickDur >= 1.5 && ct >= quickDur - 0.5;
-    const wrapped = now - lastSeekingAt >= 1200 && prevLast >= 1.5 && ct <= 1.5 && prevLast - ct >= 1.0;
+    const nearEndCheck = getNearEndWindowSec(video) + 0.15;
+    const nearEnd = quickDur >= 1.5 && ct >= quickDur - nearEndCheck;
+    const wrapped =
+      now - lastSeekingAt >= 1200 &&
+      now - lastUserScrubAt >= 1200 &&
+      prevLast >= 1.5 &&
+      ct <= 1.5 &&
+      prevLast - ct >= 1.0;
 
     if (hitMaxSec || nearEnd || wrapped) {
       if (hitMaxSec) lastMaxSecEvalAt = now;
@@ -1015,28 +991,51 @@
     trackedLastTime = ct;
   }
 
-  function onDocumentEnded(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement)) return;
-    if (!v2.getPref('autoNextFeed')) return;
-    if (isInsideModal(video)) return;
+  function onDocumentEnded(video) {
+    if (!getPrefsFast().autoNextFeed) return;
+    if (v2.isInsideModal(video)) return;
     evaluateAutoNext('ended', video);
   }
 
-  function onVideoResetEvent(e) {
-    const video = e.target;
+  function onVideoResetEvent(video) {
     if (video === currentTrackedVideo) {
       trackedMaxTime = 0;
       trackedLastTime = 0;
     }
   }
 
-  function onVideoSeekingEvent(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement) || isInsideModal(video)) return;
-    lastSeekingAt = Date.now();
+  function onVideoSeekingEvent(video, e, snap) {
+    if (v2.isInsideModal(video)) return;
+    const now = Date.now();
+    const ct = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+
+    // Detect native `loop` wrap-around seeking (not triggered by user scrub) as loop completion!
+    if (
+      video === currentTrackedVideo &&
+      e &&
+      e.type === 'seeking' &&
+      now - lastUserScrubAt >= 1200 &&
+      getPrefsFast().autoNextFeed
+    ) {
+      const dur =
+        trackedTrueDuration > 0
+          ? trackedTrueDuration
+          : (snap && snap.video === video ? snap.getTrueDuration() : v2.getVideoDuration(video));
+      if (
+        dur >= 1.5 &&
+        trackedLastTime >= dur * 0.75 &&
+        ct <= 1.5 &&
+        trackedMaxTime >= Math.min(dur * 0.35, 1.0)
+      ) {
+        evaluateAutoNext('loop_wrap', video);
+        trackedLastTime = ct;
+        return;
+      }
+    }
+
+    lastSeekingAt = now;
     if (video === currentTrackedVideo) {
-      trackedLastTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      trackedLastTime = ct;
     }
   }
 
@@ -1044,43 +1043,10 @@
   // Dock Quick Toggles & Coordination (Auto-Next / Skip Live / Skip Ads)
   // =========================================================
 
-  function buildFallbackIconSvg(paths, size = 13) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', String(size));
-    svg.setAttribute('height', String(size));
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    for (let i = 0; i < paths.length; i++) {
-      const p = document.createElementNS(ns, 'path');
-      p.setAttribute('d', paths[i]);
-      p.setAttribute('stroke', 'currentColor');
-      p.setAttribute('stroke-width', '1.45');
-      p.setAttribute('stroke-linecap', 'round');
-      p.setAttribute('stroke-linejoin', 'round');
-      svg.appendChild(p);
-    }
-    return svg;
-  }
-
-  function resolveDockIcon(name, fallbackPaths) {
-    try {
-      if (typeof v2.createIcon === 'function') {
-        const probe = v2.createIcon(name, 13);
-        const unknownProbe = v2.createIcon('__dy_unknown_icon_probe__', 13);
-        if (probe && unknownProbe && probe.innerHTML !== unknownProbe.innerHTML) {
-          return name;
-        }
-      }
-    } catch (_) {}
-    return buildFallbackIconSvg(fallbackPaths, 13);
-  }
-
-  function syncDockButton() {
+  function syncDockButton(snap = null) {
     if (!v2.dock?.registerButton) return;
-    const prefs = v2.getPrefs();
-    const shouldHide = isImModalOpen() || !getMainSlideList();
+    const prefs = getPrefsFast();
+    const shouldHide = snap ? (snap.isModal || !snap.slideList) : (isImModalOpen() || !getMainSlideList());
     const autoNextOn = !!prefs.autoNextFeed;
     const skipLiveOn = !!prefs.skipLive;
     const skipAdsOn = !!prefs.skipAds;
@@ -1094,7 +1060,7 @@
 
       v2.dock.registerButton({
         id: 'feed-auto-next',
-        icon: resolveDockIcon('skip', ['M3 4.5 8.5 8 3 11.5v-7Z', 'M10.5 4.5v7']),
+        icon: 'skip',
         label: '连播',
         title: '推荐流播完自动下一条（点此切换）',
         order: 240,
@@ -1123,11 +1089,7 @@
 
       v2.dock.registerButton({
         id: 'feed-skip-live',
-        icon: resolveDockIcon('live', [
-          'M2.6 5.4h10.8a1 1 0 0 1 1 1v5.6a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1V6.4a1 1 0 0 1 1-1Z',
-          'M5.4 3 8 5.4 10.6 3',
-          'M5.4 9.2h5.2',
-        ]),
+        icon: 'live',
         label: '跳直播',
         title: '刷推荐流自动跳过直播间（点击开关）',
         order: 250,
@@ -1137,8 +1099,7 @@
         accent: 'amber',
         hidden: shouldHide,
         onClick: () => {
-          const cur = !!v2.getPref('skipLive');
-          const next = !cur;
+          const next = !v2.getPref('skipLive');
           v2.setPref('skipLive', next);
           const slideInfo = getActiveFeedSlide();
           v2.showCornerHud(
@@ -1151,10 +1112,7 @@
 
       v2.dock.registerButton({
         id: 'feed-skip-ads',
-        icon: resolveDockIcon('ad', [
-          'M8 2.2 13.2 4.3v3.5c0 3.1-2.2 5.3-5.2 6-3-.7-5.2-2.9-5.2-6V4.3L8 2.2Z',
-          'M5.6 5.6 10.4 10.4',
-        ]),
+        icon: 'ad',
         label: '跳广告',
         title: '刷推荐流自动跳过广告与推广（点击开关）',
         order: 260,
@@ -1164,8 +1122,7 @@
         accent: 'amber',
         hidden: shouldHide,
         onClick: () => {
-          const cur = !!v2.getPref('skipAds');
-          const next = !cur;
+          const next = !v2.getPref('skipAds');
           v2.setPref('skipAds', next);
           const slideInfo = getActiveFeedSlide();
           v2.showCornerHud(
@@ -1198,27 +1155,34 @@
   }
 
   // =========================================================
-  // Inspection Scheduler & Observers
+  // Inspection Scheduler & Dynamic Bus Subscriptions
   // =========================================================
 
-  function runInspect() {
-    syncDockButton();
-    if (isImModalOpen()) {
+  function isAnyFeedFeatureOn(prefs = getPrefsFast()) {
+    return !!(prefs.skipLive || prefs.skipAds || prefs.autoNextFeed);
+  }
+
+  function runInspect(snap = null) {
+    syncDockButton(snap);
+    const prefs = getPrefsFast();
+    if (!isAnyFeedFeatureOn(prefs)) return;
+    if (snap ? snap.isModal : isImModalOpen()) {
       resetVideoTracker('', null);
       return;
     }
-    const slideInfo = getActiveFeedSlide();
+    const slideInfo = getActiveFeedSlide(snap);
     syncTrackerToActiveSlide(slideInfo);
-    if (slideInfo) {
+    if (slideInfo && (prefs.skipLive || prefs.skipAds)) {
       evaluateSkipOnSlide(slideInfo);
     }
   }
 
   function scheduleInspect(delayMs = SKIP_SETTLE_DELAY_MS) {
+    if (!isAnyFeedFeatureOn()) return;
     clearTimeout(inspectTimer);
     inspectTimer = setTimeout(() => {
       inspectTimer = 0;
-      runInspect();
+      if (!document.hidden) runInspect();
     }, delayMs);
   }
 
@@ -1230,11 +1194,7 @@
       clearHoverOverlay();
       return;
     }
-    const overlayMatch = v2.isInsideCompanionUi(t)
-      ? t
-      : t.closest(
-          '[data-inuser], xg-controls, .douyin-player-controls-inner, [data-e2e="video-player-share"], [data-e2e="im-dialog"]'
-        );
+    const overlayMatch = v2.isInsideCompanionUi(t) ? t : t.closest(OVERLAY_HOVER_SELECTOR);
     isHoveringOverlay = !!overlayMatch;
     lastHoveredOverlayEl = overlayMatch || null;
   }
@@ -1246,57 +1206,168 @@
     }
   }
 
+  function onPointerDownScrub(e) {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    if (t instanceof Element && t.closest('[class*="progress"], .xgplayer-progress, .douyin-player-progress')) {
+      lastUserScrubAt = Date.now();
+    }
+  }
+
+  function onTypingActivity(e) {
+    const t = e.target;
+    if (t instanceof Element && v2.isTypingElement(t)) {
+      lastTypingActivityAt = Date.now();
+    } else if (
+      e.type === 'keydown' &&
+      (e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight' ||
+        e.code === 'Comma' ||
+        e.code === 'Period' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === ',' ||
+        e.key === '.')
+    ) {
+      if (!v2.isTypingElement()) lastUserScrubAt = Date.now();
+    }
+  }
+
   function onKeyDownManualNav(e) {
-    if (!e.isTrusted || v2.isTypingElement() || isImModalOpen()) return;
-    // If user manually presses ArrowUp right after auto-skip(s), suppress recently skipped slides too
+    if (!e.isTrusted || e.isComposing || e.keyCode === 229 || v2.isTypingElement() || isImModalOpen()) return;
     if (e.key === 'ArrowUp' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      const now = Date.now();
-      const hasRecent = recentSkippedKeys.some((item) => now - item.at < 15000);
-      if (hasRecent) {
-        for (let i = 0; i < recentSkippedKeys.length; i++) {
-          if (now - recentSkippedKeys[i].at < 15000) {
-            suppressSlideKey(recentSkippedKeys[i].key);
-          }
-        }
-        undoGraceUntil = now + 1400;
-        pendingUndoRecordSlide = true;
-        setTimeout(() => {
-          if (!pendingUndoRecordSlide) return;
-          pendingUndoRecordSlide = false;
-          const landed = getActiveFeedSlide();
-          if (landed?.slideKey) suppressSlideKey(landed.slideKey);
-        }, 360);
+      markManualBackwardNav();
+    }
+  }
+
+  function onWheelBackwardNav(e) {
+    if (!e.isTrusted || e.deltaY >= -8 || isImModalOpen()) return;
+    const t = e.target;
+    if (t instanceof Element) {
+      if (v2.isInsideCompanionUi(t)) return;
+      if (t.closest('[data-e2e="im-dialog"], .messageMessageListlist, #videoSideCard, [data-e2e="comment-list"]')) return;
+    }
+    markManualBackwardNav();
+  }
+
+  function onClickPrevBtnNav(e) {
+    if (!e.isTrusted || isImModalOpen()) return;
+    const t = e.target;
+    if (t instanceof Element && t.closest('.xgplayer-playswitch-prev') && !v2.isInsideModal(t)) {
+      markManualBackwardNav();
+    }
+  }
+
+  function syncDynamicListeners() {
+    const prefs = getPrefsFast();
+    const wantAutoNext = !!prefs.autoNextFeed;
+    const wantSkip = !!(prefs.skipLive || prefs.skipAds);
+    const wantAny = wantAutoNext || wantSkip;
+
+    // 1. Auto-next listeners (media + hover + scrub) — 0 overhead when autoNextFeed === false!
+    if (wantAutoNext && !autoNextListenersAttached) {
+      autoNextListenersAttached = true;
+      autoNextMediaUnsubs = [
+        v2.bus.onMedia('timeupdate', onDocumentTimeUpdate),
+        v2.bus.onMedia('ended', onDocumentEnded),
+        v2.bus.onMedia('seeking', onVideoSeekingEvent),
+        v2.bus.onMedia('seeked', onVideoSeekingEvent),
+        v2.bus.onMedia('emptied', onVideoResetEvent),
+        v2.bus.onMedia('loadstart', onVideoResetEvent),
+      ];
+      document.addEventListener('pointerover', onPointerOver, { passive: true, capture: true });
+      document.addEventListener('pointerout', onPointerOut, { passive: true, capture: true });
+      document.addEventListener('pointerdown', onPointerDownScrub, { passive: true, capture: true });
+      document.documentElement?.addEventListener('pointerleave', clearHoverOverlay, { passive: true });
+      window.addEventListener('blur', clearHoverOverlay);
+    } else if (!wantAutoNext && autoNextListenersAttached) {
+      autoNextListenersAttached = false;
+      for (let i = 0; i < autoNextMediaUnsubs.length; i++) autoNextMediaUnsubs[i]();
+      autoNextMediaUnsubs = [];
+      document.removeEventListener('pointerover', onPointerOver, true);
+      document.removeEventListener('pointerout', onPointerOut, true);
+      document.removeEventListener('pointerdown', onPointerDownScrub, true);
+      document.documentElement?.removeEventListener('pointerleave', clearHoverOverlay);
+      window.removeEventListener('blur', clearHoverOverlay);
+      clearHoverOverlay();
+    }
+
+    // 2. Skip backward-nav listeners (ArrowUp / upward wheel / native prev button) — 0 overhead when skip OFF!
+    if (wantSkip && !skipNavListenersAttached) {
+      skipNavListenersAttached = true;
+      document.addEventListener('keydown', onKeyDownManualNav, true);
+      document.addEventListener('wheel', onWheelBackwardNav, { passive: true, capture: true });
+      document.addEventListener('click', onClickPrevBtnNav, true);
+    } else if (!wantSkip && skipNavListenersAttached) {
+      skipNavListenersAttached = false;
+      document.removeEventListener('keydown', onKeyDownManualNav, true);
+      document.removeEventListener('wheel', onWheelBackwardNav, true);
+      document.removeEventListener('click', onClickPrevBtnNav, true);
+    }
+
+    // 3. Typing activity tracker + shared bus DOM mutation subscription — 0 overhead when all 3 feed prefs OFF!
+    // Bind keydown on window capture (same target as player-tools.js) so player-tools stopPropagation never starves scrub detection.
+    if (wantAny && !typingTrackAttached) {
+      typingTrackAttached = true;
+      window.addEventListener('keydown', onTypingActivity, true);
+      document.addEventListener('input', onTypingActivity, true);
+      document.addEventListener('focusin', onTypingActivity, true);
+      document.addEventListener('compositionstart', onTypingActivity, true);
+      busDomMutUnsub = v2.bus.onDomMutation(() => {
+        scheduleInspect(SKIP_SETTLE_DELAY_MS);
+      }, v2.bus.MUT_SLIDE);
+    } else if (!wantAny && typingTrackAttached) {
+      typingTrackAttached = false;
+      window.removeEventListener('keydown', onTypingActivity, true);
+      document.removeEventListener('input', onTypingActivity, true);
+      document.removeEventListener('focusin', onTypingActivity, true);
+      document.removeEventListener('compositionstart', onTypingActivity, true);
+      if (busDomMutUnsub) {
+        busDomMutUnsub();
+        busDomMutUnsub = null;
       }
+      clearTimeout(inspectTimer);
+      inspectTimer = 0;
     }
   }
 
   function startObservers() {
-    document.addEventListener('timeupdate', onDocumentTimeUpdate, true);
-    document.addEventListener('ended', onDocumentEnded, true);
-    document.addEventListener('seeking', onVideoSeekingEvent, true);
-    document.addEventListener('seeked', onVideoSeekingEvent, true);
-    document.addEventListener('emptied', onVideoResetEvent, true);
-    document.addEventListener('loadstart', onVideoResetEvent, true);
-    document.addEventListener(
-      'play',
-      (e) => {
-        if (e.target instanceof HTMLVideoElement && !isInsideModal(e.target)) {
-          scheduleInspect(160);
-        }
-      },
-      true
-    );
-    document.addEventListener('pointerover', onPointerOver, { passive: true, capture: true });
-    document.addEventListener('pointerout', onPointerOut, { passive: true, capture: true });
-    document.documentElement?.addEventListener('pointerleave', clearHoverOverlay, { passive: true });
-    window.addEventListener('blur', clearHoverOverlay);
-    document.addEventListener('keydown', onKeyDownManualNav, true);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) clearHoverOverlay();
-      else scheduleInspect(240);
+    syncDynamicListeners();
+
+    v2.bus.onActiveVideoChange((snap) => {
+      syncDockButton(snap);
+      if (isAnyFeedFeatureOn() && !snap.isModal) {
+        scheduleInspect(160);
+      }
+    });
+
+    v2.bus.onModalChange((snap) => {
+      syncDockButton(snap);
+      if (snap.isModal) {
+        resetVideoTracker('', null);
+      } else if (isAnyFeedFeatureOn()) {
+        scheduleInspect(160);
+      }
+    });
+
+    v2.bus.onVisibilityChange((hidden) => {
+      if (hidden) clearHoverOverlay();
+      else if (isAnyFeedFeatureOn()) scheduleInspect(240);
+    });
+
+    v2.bus.onTick((snap) => {
+      syncDockButton(snap);
+      const prefs = getPrefsFast();
+      if (!isAnyFeedFeatureOn(prefs) || snap.isModal) return;
+      const slideInfo = getActiveFeedSlide(snap);
+      syncTrackerToActiveSlide(slideInfo);
+      if (slideInfo && (prefs.skipLive || prefs.skipAds)) {
+        evaluateSkipOnSlide(slideInfo);
+      }
     });
 
     v2.onPrefChange((_prefs, changedKeys) => {
+      syncDynamicListeners();
       syncDockButton();
       if (
         changedKeys.includes('skipLive') ||
@@ -1308,68 +1379,13 @@
       }
     });
 
-    rootObserver = new MutationObserver((mutations) => {
-      let relevant = false;
-      for (let i = 0; i < mutations.length; i++) {
-        const m = mutations[i];
-        const target = m.target;
-        if (target instanceof Element && v2.isInsideCompanionUi(target)) continue;
-        if (m.type === 'attributes') {
-          relevant = true;
-          break;
-        }
-        if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
-          for (let j = 0; j < m.addedNodes.length; j++) {
-            const n = m.addedNodes[j];
-            if (n.nodeType === 1 && n.childElementCount > 0 && !v2.isInsideCompanionUi(n)) {
-              relevant = true;
-              break;
-            }
-          }
-          if (relevant) break;
-          for (let j = 0; j < m.removedNodes.length; j++) {
-            const n = m.removedNodes[j];
-            if (n.nodeType === 1 && n.childElementCount > 0 && !v2.isInsideCompanionUi(n)) {
-              relevant = true;
-              break;
-            }
-          }
-          if (relevant) break;
-        }
-      }
-      if (relevant) {
-        scheduleInspect(SKIP_SETTLE_DELAY_MS);
-      }
-    });
-
-    const attachBodyObserver = () => {
-      if (!document.body) return;
-      rootObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-e2e', 'data-e2e-vid', 'data-active', 'data-e2e-state'],
-      });
-      syncDockButton();
-      scheduleInspect(250);
+    const boot = () => {
+      const snap = v2.bus.getSnapshot({ maxAgeMs: 120 });
+      syncDockButton(snap);
+      if (isAnyFeedFeatureOn()) scheduleInspect(250);
     };
-
-    if (document.body) attachBodyObserver();
-    else document.addEventListener('DOMContentLoaded', attachBodyObserver, { once: true });
-
-    // Low-frequency heartbeat catches SPA transitions or silent React fiber index updates
-    heartbeatTimer = setInterval(() => {
-      if (document.hidden) return;
-      syncDockButton();
-      const prefs = v2.getPrefs();
-      if (!prefs.skipLive && !prefs.skipAds && !prefs.autoNextFeed) return;
-      if (isImModalOpen()) return;
-      const slideInfo = getActiveFeedSlide();
-      syncTrackerToActiveSlide(slideInfo);
-      if (slideInfo && (prefs.skipLive || prefs.skipAds)) {
-        evaluateSkipOnSlide(slideInfo);
-      }
-    }, 950);
+    if (document.body) boot();
+    else document.addEventListener('DOMContentLoaded', boot, { once: true });
   }
 
   // =========================================================
@@ -1381,7 +1397,7 @@
     const slideInfo = modalOpen ? null : getActiveFeedSlide();
     const live = detectLiveSlide(slideInfo);
     const ad = detectAdSlide(slideInfo);
-    const trueDuration = slideInfo ? getTrueDuration(slideInfo.videoEl, slideInfo.slideData) : 0;
+    const trueDuration = slideInfo && slideInfo.videoEl ? v2.getVideoDuration(slideInfo.videoEl, { slideData: slideInfo.slideData }) : 0;
     const pauseReason = slideInfo ? getAutoNextPauseReason(slideInfo.videoEl, slideInfo) : modalOpen ? 'modal_open' : 'no_slide';
 
     return {
@@ -1400,7 +1416,7 @@
       trueDuration,
       currentTime: slideInfo?.videoEl ? slideInfo.videoEl.currentTime : 0,
       nativeAutoPlayOn: slideInfo ? isNativeAutoPlayOn(slideInfo) : false,
-      commentDrawerOpen: isCommentDrawerOpen(),
+      commentDrawerOpen: v2.isCommentDrawerOpen({ excludeModal: true }),
       autoNextPauseReason: pauseReason,
       circuitBreakerPaused: Date.now() < circuitBreakerUntil,
       skipStats: { ...skipStats },

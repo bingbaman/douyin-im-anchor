@@ -30,12 +30,10 @@
     }
   }
 
-  function queryMessageLists() {
-    const fast = document.getElementsByClassName(LIST_CLASS);
-    if (fast.length > 0) return fast;
-    if (activeControllers.size > 0) return fast;
-    return document.querySelectorAll(LIST_FALLBACK_SELECTOR);
-  }
+  // Full-document `[class*=...]` substring scans are expensive on Douyin's huge DOM:
+  // only fall back to them when the exact class is absent, and at most once per interval.
+  const FALLBACK_SCAN_MIN_INTERVAL_MS = 1500;
+  let lastFallbackScanTs = 0;
 
   function getPrimaryMessageList() {
     const fast = document.getElementsByClassName(LIST_CLASS);
@@ -73,21 +71,47 @@
     return {};
   }
 
-  function saveAnchorStore(store) {
+  function pruneAnchorStore(store) {
+    const entries = Object.entries(store);
+    if (entries.length <= MAX_STORED_CONVS) return store;
+    entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+    return Object.fromEntries(entries.slice(0, MAX_STORED_CONVS));
+  }
+
+  // Read-merge-write so multiple Douyin tabs never clobber each other's anchors,
+  // and prune the in-memory copy too (not only the serialized one).
+  function writeAnchor(convId, anchor) {
+    if (!convId) return;
+    const next = { ...loadAnchorStore() };
+    if (anchor) next[convId] = anchor;
+    else delete next[convId];
+    anchorStore = pruneAnchorStore(next);
     try {
-      const entries = Object.entries(store);
-      if (entries.length > MAX_STORED_CONVS) {
-        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-        store = Object.fromEntries(entries.slice(0, MAX_STORED_CONVS));
-      }
-      localStorage.setItem(STORAGE_ANCHORS_KEY, JSON.stringify(store));
+      localStorage.setItem(STORAGE_ANCHORS_KEY, JSON.stringify(anchorStore));
     } catch (_) {}
   }
 
   const settings = loadSettings();
-  let anchorStore = loadAnchorStore();
+  let anchorStore = pruneAnchorStore(loadAnchorStore());
   const attachedLists = new WeakMap();
   const activeControllers = new Set();
+
+  function syncAllToolbars() {
+    for (const ctrl of activeControllers) {
+      if (!ctrl.destroyed) ctrl.scheduleUiSync();
+    }
+  }
+
+  // Cross-tab sync for anchors & lock setting
+  window.addEventListener('storage', (e) => {
+    if (e.key === STORAGE_ANCHORS_KEY) {
+      anchorStore = pruneAnchorStore(loadAnchorStore());
+      syncAllToolbars();
+    } else if (e.key === STORAGE_SETTINGS_KEY) {
+      settings.lockEnabled = loadSettings().lockEnabled;
+      syncAllToolbars();
+    }
+  });
 
   function getReactFiber(el) {
     if (!el) return null;
@@ -104,12 +128,56 @@
     }
   }
 
+  function findVirtualListInHooks(fiber, list) {
+    let h = fiber.memoizedState;
+    let steps = 0;
+    while (h && steps < 80) {
+      const ms = h.memoizedState;
+      if (ms && typeof ms === 'object' && 'current' in ms) {
+        const cur = ms.current;
+        if (cur && typeof cur.scrollToIndex === 'function' && cur.scrollElement === list) {
+          return cur;
+        }
+      }
+      h = h.next;
+      steps++;
+    }
+    return null;
+  }
+
+  // `vl` (virtual-list instance) needs an up-to-80-hook walk per fiber, yet most callers
+  // (scroll-frame UI sync, floating poll, chat-video heartbeat) only need convId/syProps.
+  // It is therefore resolved lazily on first property access; the result shape is unchanged.
   function getInternals(list) {
+    let vlCandidates = null;
+    let vlResolved = false;
+    let vlValue = null;
     const result = {
       convId: null,
       syProps: null,
-      vl: null,
     };
+    Object.defineProperty(result, 'vl', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vlResolved) {
+          vlResolved = true;
+          if (vlCandidates) {
+            try {
+              for (let i = 0; i < vlCandidates.length && !vlValue; i++) {
+                vlValue = findVirtualListInHooks(vlCandidates[i], list);
+              }
+            } catch (_) {}
+          }
+          vlCandidates = null;
+        }
+        return vlValue;
+      },
+      set(v) {
+        vlResolved = true;
+        vlValue = v;
+      },
+    });
     if (!list) return result;
     try {
       let f = getReactFiber(list);
@@ -124,23 +192,9 @@
         if (!result.convId && typeof f.key === 'string' && /\d+:\d+:\d+/.test(f.key)) {
           result.convId = f.key;
         }
-        if (!result.vl && props && props.curConversation) {
-          let h = f.memoizedState;
-          let steps = 0;
-          while (h && steps < 80) {
-            const ms = h.memoizedState;
-            if (ms && typeof ms === 'object' && 'current' in ms) {
-              const cur = ms.current;
-              if (cur && typeof cur.scrollToIndex === 'function' && cur.scrollElement === list) {
-                result.vl = cur;
-                break;
-              }
-            }
-            h = h.next;
-            steps++;
-          }
+        if (props && props.curConversation) {
+          (vlCandidates || (vlCandidates = [])).push(f);
         }
-        if (result.syProps && result.convId && result.vl) break;
       }
     } catch (_) {}
 
@@ -444,21 +498,48 @@
 
     setAnchor(anchor) {
       this.refreshConvId();
-      if (!anchor) {
-        delete anchorStore[this.convId];
-      } else {
-        anchorStore[this.convId] = anchor;
-      }
-      saveAnchorStore(anchorStore);
+      writeAnchor(this.convId, anchor || null);
       this.scheduleUiSync();
     }
 
     refreshConvId() {
-      const next = getInternals(this.list).convId;
-      if (next && next !== this.convId) {
-        this.convId = next;
-        this.notifyConversationMeta();
+      const internals = getInternals(this.list);
+      const next = internals.convId;
+      if (!next || next === this.convId) return false;
+      // Ignore a transient fiber-miss fallback ('default' or 'name:...' with no fiber syProps)
+      // when we already have a concrete convId
+      const hasRealConv = !!this.convId && this.convId !== 'default' && !this.convId.startsWith('name:');
+      if (next === 'default' && this.convId && this.convId !== 'default') return false;
+      if (hasRealConv && next.startsWith('name:') && !internals.syProps) return false;
+      const prevConvId = this.convId;
+      this.convId = next;
+      // Douyin may reuse the same list node across conversations: drop the previous
+      // chat's scroll bookkeeping so its anchor/dist never block or hijack the new chat.
+      // (A fallback id resolving to the real one is the same chat, not a switch.)
+      const isFallbackUpgrade =
+        !prevConvId ||
+        prevConvId === 'default' ||
+        (prevConvId.startsWith('name:') && !next.startsWith('name:'));
+      const switched = !isFallbackUpgrade;
+      if (switched) this.resetScrollStateForNewConversation();
+      this.notifyConversationMeta();
+      return switched;
+    }
+
+    resetScrollStateForNewConversation() {
+      this.cancelOngoingAnimations();
+      clearTimeout(this.scrollDebounceTimer);
+      if (this.reparentCheckRaf) {
+        cancelAnimationFrame(this.reparentCheckRaf);
+        this.reparentCheckRaf = 0;
       }
+      this.lastStableAnchor = null;
+      this.lastKnownDist = 0;
+      this.lastStableDist = 0;
+      this.lastUserBottomIntentTs = Date.now();
+      this.lastAutoRestoreTs = 0;
+      this.hideToast();
+      this.scheduleUiSync();
     }
 
     notifyConversationMeta() {
@@ -508,6 +589,8 @@
 
     shouldBlockJumpToBottom(targetTop) {
       if (!this.isProgrammaticJumpToBottom(targetTop)) return false;
+      // On a reused list node, allow the new conversation's initial jump-to-bottom
+      if (this.refreshConvId()) return false;
       if (!settings.lockEnabled) {
         this.captureBeforeJumpToBottom();
         return false;
@@ -536,23 +619,31 @@
       const self = this;
       const list = this.list;
 
-      list.scrollTo = function patchedScrollTo(...args) {
-        const top = parseScrollToArgs(args);
-        if (top !== null && self.shouldBlockJumpToBottom(top)) {
-          self.onBlockedJump();
-          return;
+      const patchedScrollTo = function patchedScrollTo(...args) {
+        if (!self.destroyed) {
+          const top = parseScrollToArgs(args);
+          if (top !== null && self.shouldBlockJumpToBottom(top)) {
+            self.onBlockedJump();
+            return;
+          }
         }
         return origScrollTo.apply(this, args);
       };
 
-      list.scroll = function patchedScroll(...args) {
-        const top = parseScrollToArgs(args);
-        if (top !== null && self.shouldBlockJumpToBottom(top)) {
-          self.onBlockedJump();
-          return;
+      const patchedScroll = function patchedScroll(...args) {
+        if (!self.destroyed) {
+          const top = parseScrollToArgs(args);
+          if (top !== null && self.shouldBlockJumpToBottom(top)) {
+            self.onBlockedJump();
+            return;
+          }
         }
         return origScroll.apply(this, args);
       };
+
+      list.scrollTo = patchedScrollTo;
+      list.scroll = patchedScroll;
+      this._patched = { scrollTo: patchedScrollTo, scroll: patchedScroll, scrollTop: false };
 
       if (scrollTopDesc && scrollTopDesc.configurable) {
         Object.defineProperty(list, 'scrollTop', {
@@ -562,15 +653,31 @@
             return rawGetScrollTop(this);
           },
           set(val) {
-            const num = Number(val);
-            if (!Number.isNaN(num) && self.shouldBlockJumpToBottom(num)) {
-              self.onBlockedJump();
-              return;
+            if (!self.destroyed) {
+              const num = Number(val);
+              if (!Number.isNaN(num) && self.shouldBlockJumpToBottom(num)) {
+                self.onBlockedJump();
+                return;
+              }
             }
             rawSetScrollTop(this, val);
           },
         });
+        this._patched.scrollTop = true;
       }
+    }
+
+    // Remove our per-instance overrides so a destroyed controller never keeps blocking scrolls
+    unpatchScrollMethods() {
+      const list = this.list;
+      const p = this._patched;
+      if (!list || !p) return;
+      this._patched = null;
+      try {
+        if (Object.prototype.hasOwnProperty.call(list, 'scrollTo') && list.scrollTo === p.scrollTo) delete list.scrollTo;
+        if (Object.prototype.hasOwnProperty.call(list, 'scroll') && list.scroll === p.scroll) delete list.scroll;
+        if (p.scrollTop && Object.prototype.hasOwnProperty.call(list, 'scrollTop')) delete list.scrollTop;
+      } catch (_) {}
     }
 
     startStabilize(anchor, durationMs) {
@@ -593,7 +700,11 @@
       };
 
       const align = () => {
-        if (done || this.destroyed) return;
+        if (done) return;
+        if (this.destroyed) {
+          stop();
+          return;
+        }
         const el = findMessageElementInDom(list, anchor);
         if (el) {
           const listRect = list.getBoundingClientRect();
@@ -614,7 +725,11 @@
       };
 
       const tick = () => {
-        if (done || this.destroyed) return;
+        if (done) return;
+        if (this.destroyed) {
+          stop();
+          return;
+        }
         align();
         if (performance.now() < deadline) {
           rafId = requestAnimationFrame(tick);
@@ -670,6 +785,9 @@
       if (this.lastStableDist < 80 || currDist > 10) return;
       if (reason !== 'reparent' && Date.now() - this.lastUserScrollGestureTs < 420) return;
 
+      // Never restore the previous chat's scroll position onto a newly switched conversation
+      if (this.refreshConvId()) return;
+
       if (!settings.lockEnabled) {
         this.scheduleUiSync();
         return;
@@ -700,8 +818,10 @@
 
       cancelAnimationFrame(this.reparentCheckRaf);
       this.reparentCheckRaf = requestAnimationFrame(() => {
+        this.reparentCheckRaf = 0;
         if (this.destroyed || !this.list.isConnected || this.isRestoring) return;
         if (Date.now() - this.lastUserBottomIntentTs < 650) return;
+        if (this.refreshConvId()) return;
         const d = getDistFromBottom(this.list);
         if (d <= 10 && this.lastStableDist >= 80) {
           if (targetAnchor) {
@@ -955,7 +1075,7 @@
       settingsBtn.type = 'button';
       settingsBtn.className = 'dy-im-anchor-btn';
       settingsBtn.dataset.dyAction = 'settings';
-      settingsBtn.title = '打开抖音聊天伴侣设置中心（v2.0）';
+      settingsBtn.title = '打开抖音聊天伴侣设置中心';
       settingsBtn.append(createSvgIcon('settings'), document.createTextNode('设置'));
       settingsBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1040,7 +1160,7 @@
 
     handlePinClick() {
       const existing = this.getAnchor();
-      if (existing && existing.pinned && isAnchorVisibleInViewport(this.list, existing)) {
+      if (existing && existing.pinned) {
         this.setAnchor({ ...existing, pinned: false, updatedAt: Date.now() });
         this.showToast('已取消固定锚点');
         return;
@@ -1090,9 +1210,7 @@
     }
 
     syncAllToolbars() {
-      for (const ctrl of activeControllers) {
-        if (!ctrl.destroyed) ctrl.scheduleUiSync();
-      }
+      syncAllToolbars();
     }
 
     scheduleUiSync() {
@@ -1245,10 +1363,22 @@
       };
 
       const onWrapperPointerDown = (e) => {
-        if (this.isInsideOurUi(e.target)) return;
-        if (e.target && e.target.closest && e.target.closest('[data-message-id]')) return;
-        const txt = (e.target?.innerText || e.target?.closest?.('button, div')?.innerText || '').trim();
-        if (/回到底部|新消息|条未读/.test(txt)) {
+        const target = e.target;
+        if (!(target instanceof Element) || target === list) return;
+        if (this.isInsideOurUi(target)) return;
+        if (target.closest('[data-message-id]')) return;
+        // Only short-text controls (the native "新消息 / 回到底部" pill) count as bottom intent;
+        // never read the whole list's innerText (e.g. scrollbar drags on the list itself).
+        let isBottomPill = false;
+        for (let el = target, d = 0; el && d < 4 && el !== list && el !== wrapper; d++, el = el.parentElement) {
+          const txt = (el.textContent || '').replace(/\s+/g, '');
+          if (txt.length > 24) break;
+          if (/回到底部|新消息|条未读/.test(txt)) {
+            isBottomPill = true;
+            break;
+          }
+        }
+        if (isBottomPill) {
           if (getDistFromBottom(list) >= 90) {
             this.captureBeforeJumpToBottom();
           }
@@ -1295,6 +1425,8 @@
           !recentUserScroll &&
           !recentBottomIntent
         ) {
+          // Check for a conversation switch before lastStableAnchor short-circuits getAnchor()
+          if (this.refreshConvId()) return;
           const saved = this.lastStableAnchor || this.getAnchor();
           if (settings.lockEnabled && saved && now - this.lastAutoRestoreTs > 1000) {
             this.lastAutoRestoreTs = now;
@@ -1392,6 +1524,9 @@
       if (this.destroyed) return;
       this.destroyed = true;
       activeControllers.delete(this);
+      // Let scanAndAttach re-attach a fresh controller if React reconnects the same node later
+      if (attachedLists.get(this.list) === this) attachedLists.delete(this.list);
+      this.unpatchScrollMethods();
       this.cancelOngoingAnimations();
       this.cancelDetachCheck();
       clearTimeout(this.scrollDebounceTimer);
@@ -1408,10 +1543,21 @@
   }
 
   function scanAndAttach() {
-    const lists = queryMessageLists();
+    let lists = document.getElementsByClassName(LIST_CLASS);
+    if (lists.length === 0) {
+      const wait = FALLBACK_SCAN_MIN_INTERVAL_MS - (Date.now() - lastFallbackScanTs);
+      if (wait > 0) {
+        // Trailing scan so a list mounted during the throttle window is still attached
+        scheduleScan(wait + 20);
+        return;
+      }
+      lastFallbackScanTs = Date.now();
+      lists = document.querySelectorAll(LIST_FALLBACK_SELECTOR);
+    }
     for (let i = 0; i < lists.length; i++) {
       const list = lists[i];
-      if (!attachedLists.has(list)) {
+      const existing = attachedLists.get(list);
+      if (!existing || existing.destroyed) {
         try {
           attachedLists.set(list, new ChatListController(list));
         } catch (_) {}
@@ -1421,16 +1567,34 @@
 
   // Throttled scan: prevents querySelector churn while Douyin danmaku / timers mutate DOM at 60fps
   let scanTimer = 0;
-  function scheduleScan() {
+  let pendingHiddenScan = false;
+  function scheduleScan(delayMs = 220) {
     if (scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = 0;
+      if (document.hidden) {
+        pendingHiddenScan = true;
+        return;
+      }
       scanAndAttach();
-    }, 220);
+    }, delayMs);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && pendingHiddenScan) {
+      pendingHiddenScan = false;
+      scheduleScan(60);
+    }
+  });
 
   const rootObserver = new MutationObserver((mutations) => {
     let sawStructuralAddition = false;
+
+    // Background tab with no attached chat list: just remember to scan once visible again
+    if (document.hidden && activeControllers.size === 0) {
+      pendingHiddenScan = true;
+      return;
+    }
 
     if (activeControllers.size > 0) {
       for (const ctrl of activeControllers) {
@@ -1478,7 +1642,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '2.1.1',
+    version: '2.2.0',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
     getPrimaryList: getPrimaryMessageList,
@@ -1519,11 +1683,7 @@
       return findMessageElementInDom(list, anchor);
     },
     flashHighlight,
-    syncAllToolbars: () => {
-      for (const ctrl of activeControllers) {
-        if (!ctrl.destroyed) ctrl.scheduleUiSync();
-      }
-    },
+    syncAllToolbars,
     rescan: scanAndAttach,
   };
 })();

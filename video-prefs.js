@@ -73,6 +73,8 @@
   const VALID_DOCK_ZONES = new Set(['top', 'bottom']);
   const VALID_DOCK_ACCENTS = new Set(['red', 'green', 'blue', 'amber']);
   const AWEME_ID_RE = /^\d{15,22}$/;
+  const VIDEO_CLASS_ID_RE = /\bvideo_(\d{15,22})\b/;
+  const CLARITY_ID_RE = /playclarity-setting-unique-(\d{15,22})-/;
   const GENERIC_FRIEND_NAMES = new Set(['', '私信', '默认', 'default', '消息', '聊天']);
 
   function clampNum(val, min, max, fallback) {
@@ -239,7 +241,14 @@
   ].join(', ');
 
   const PROTECTED_HEADER_TEXTS = new Set(['通知', '消息', '投稿', '私信', '登录']);
+  const SIDEBAR_CORE_LINKS_SELECTOR =
+    'a[href*="/jingxuan"], a[href*="/follow"], a[href*="/friend"], a[href*="/user/self"]';
+  const SIDEBAR_EXTRA_LINKS_SELECTOR =
+    'a[href*="live.douyin.com"], a[href*="/vs"], a[href*="/series"], a[href*="/microgame"]';
+  const DOWNLOAD_TEXT_RE = /^(下载\s*(APP|抖音精选|客户端)|客户端下载)$/i;
   let cleanScanTimer = 0;
+  let lastScannedNavSig = '';
+  let lastScannedHeaderSig = '';
 
   function isProtectedCleanNode(el) {
     if (!el || el.nodeType !== 1) return true;
@@ -251,12 +260,12 @@
     return false;
   }
 
-  function scanCleanUiTargets() {
+  function scanCleanUiTargets(opts = {}) {
     if (!document.body) return;
+    const force = !!opts.force;
     const p = currentPrefs;
-    const anyCleanOn = p.cleanDownloadPrompt || p.cleanHotSearch || p.cleanShopPromo || p.cleanSidebarExtra;
 
-    // Restore searchbar placeholder if cleanHotSearch was turned off
+    // Restore or simplify searchbar placeholder only when cleanHotSearch is ON or restoring prior placeholder
     try {
       const searchInput = document.querySelector('[data-e2e="searchbar-input"]');
       if (searchInput) {
@@ -275,90 +284,139 @@
       }
     } catch (_) {}
 
-    if (!anyCleanOn) return;
-
-    // 1. Top header buttons sharing [data-e2e="something-button"] — strictly tag by exact trimmed text
-    try {
-      const header = document.querySelector('header');
-      if (header) {
-        const candidates = header.querySelectorAll('[data-e2e="something-button"]');
-        for (let i = 0; i < candidates.length; i++) {
-          const item = candidates[i];
-          if (isProtectedCleanNode(item)) continue;
-          const txt = (item.textContent || '').replace(/\s+/g, '').trim();
-          if (!txt || PROTECTED_HEADER_TEXTS.has(txt)) continue;
-          const targetNode =
-            item.parentElement &&
-            item.parentElement.tagName !== 'HEADER' &&
-            item.parentElement.childElementCount === 1 &&
-            !isProtectedCleanNode(item.parentElement) &&
-            (item.parentElement.textContent || '').replace(/\s+/g, '').trim() === txt
-              ? item.parentElement
-              : item;
-          if (txt === '客户端' || txt === '下载客户端') {
-            targetNode.setAttribute('data-dy-cc-hide', 'download');
-          } else if (txt === '充钻石' || txt === '壁纸') {
-            targetNode.setAttribute('data-dy-cc-hide', 'shop');
-          }
-        }
-      }
-    } catch (_) {}
-
-    // 2. Left navigation download card inside [data-e2e="douyin-navigation"]
-    try {
-      const nav = document.querySelector('[data-e2e="douyin-navigation"]');
-      if (nav) {
-        const navDlLinks = nav.querySelectorAll('a[href*="/downloadpage/"], a[href*="douyin-downloader"]');
-        for (let i = 0; i < navDlLinks.length; i++) {
-          const card = navDlLinks[i].closest('li, [class]') || navDlLinks[i];
-          if (!isProtectedCleanNode(card) && !card.querySelector('a[href*="/jingxuan"], a[href*="/follow"], a[href*="/friend"], a[href*="/user/self"]')) {
-            card.setAttribute('data-dy-cc-hide', 'download');
-          }
-        }
-        const navDivs = nav.querySelectorAll('div, button, a');
-        for (let i = 0; i < navDivs.length; i++) {
-          const el = navDivs[i];
-          if (el.getAttribute('data-dy-cc-hide') || isProtectedCleanNode(el)) continue;
-          if (el.childElementCount > 6) continue;
-          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-          if (txt.length > 0 && txt.length <= 24 && /^(下载\s*(APP|抖音精选|客户端)|客户端下载)$/i.test(txt)) {
-            if (!el.querySelector('a[href*="/jingxuan"], a[href*="/follow"], a[href*="/friend"], a[href*="/user/self"]')) {
-              el.setAttribute('data-dy-cc-hide', 'download');
+    // 1. Top header: [data-e2e="something-button"] & downloader link wrappers (only when download or shop clean ON)
+    if (p.cleanDownloadPrompt || p.cleanShopPromo) {
+      try {
+        const header = document.querySelector('header');
+        if (header) {
+          const headerSig = `${header.childElementCount}|${p.cleanDownloadPrompt ? 1 : 0}|${p.cleanShopPromo ? 1 : 0}`;
+          if (force || headerSig !== lastScannedHeaderSig) {
+            lastScannedHeaderSig = headerSig;
+            const candidates = header.querySelectorAll('[data-e2e="something-button"]');
+            for (let i = 0; i < candidates.length; i++) {
+              const item = candidates[i];
+              const txt = (item.textContent || '').replace(/\s+/g, '').trim();
+              if (!txt || PROTECTED_HEADER_TEXTS.has(txt)) continue;
+              const isDl = p.cleanDownloadPrompt && (txt === '客户端' || txt === '下载客户端');
+              const isShop = p.cleanShopPromo && (txt === '充钻石' || txt === '壁纸');
+              if (!isDl && !isShop) continue;
+              if (isProtectedCleanNode(item)) continue;
+              const targetNode =
+                item.parentElement &&
+                item.parentElement.tagName !== 'HEADER' &&
+                item.parentElement.childElementCount === 1 &&
+                !isProtectedCleanNode(item.parentElement) &&
+                (item.parentElement.textContent || '').replace(/\s+/g, '').trim() === txt
+                  ? item.parentElement
+                  : item;
+              targetNode.setAttribute('data-dy-cc-hide', isDl ? 'download' : 'shop');
+            }
+            // Replaces CSS header div:has(> * a[href*="douyin-downloader"]):not(:has([data-e2e="im-entry"]))
+            if (p.cleanDownloadPrompt) {
+              const dlLinks = header.querySelectorAll('a[href*="douyin-downloader"]');
+              for (let i = 0; i < dlLinks.length; i++) {
+                const a = dlLinks[i];
+                if (isProtectedCleanNode(a)) continue;
+                let wrap = a.parentElement;
+                for (let step = 0; step < 2 && wrap && wrap !== header; step++, wrap = wrap.parentElement) {
+                  if (wrap.tagName === 'DIV' && wrap.childElementCount <= 2 && !isProtectedCleanNode(wrap)) {
+                    const wTxt = (wrap.textContent || '').replace(/\s+/g, '').trim();
+                    if (!PROTECTED_HEADER_TEXTS.has(wTxt)) {
+                      wrap.setAttribute('data-dy-cc-hide', 'download');
+                    }
+                  }
+                }
+              }
             }
           }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
-    // 3. Shopping / ad chips inside .under-title-tag (lives inside [data-e2e="video-info"]; never hide normal series "合集")
-    try {
-      const tags = document.querySelectorAll('.under-title-tag');
-      for (let i = 0; i < tags.length; i++) {
-        const tag = tags[i];
-        if (
-          tag.closest('[data-e2e="im-dialog"], .dy-cc-dock, .dy-cc-settings-drawer, .dy-im-float-win') ||
-          tag.querySelector('[data-e2e="video-desc"], [data-e2e="feed-video-nickname"], [data-e2e="im-dialog"], [data-e2e="im-entry"]')
-        ) {
-          continue;
+    // 2. Left navigation download cards & sidebar extra <li> entries (strictly pref-gated, signature-cached)
+    if (p.cleanDownloadPrompt || p.cleanSidebarExtra) {
+      try {
+        const nav = document.querySelector('[data-e2e="douyin-navigation"]');
+        if (nav) {
+          const navLinks = nav.getElementsByTagName('a');
+          const navSig = `${nav.childElementCount}|${navLinks.length}|${p.cleanDownloadPrompt ? 1 : 0}|${p.cleanSidebarExtra ? 1 : 0}`;
+          if (force || navSig !== lastScannedNavSig) {
+            lastScannedNavSig = navSig;
+            if (p.cleanDownloadPrompt) {
+              const navDlLinks = nav.querySelectorAll('a[href*="/downloadpage/"], a[href*="douyin-downloader"]');
+              for (let i = 0; i < navDlLinks.length; i++) {
+                const card = navDlLinks[i].closest('li, [class]') || navDlLinks[i];
+                if (!isProtectedCleanNode(card) && !card.querySelector(SIDEBAR_CORE_LINKS_SELECTOR)) {
+                  card.setAttribute('data-dy-cc-hide', 'download');
+                }
+              }
+              const navDivs = nav.querySelectorAll('div, button, a');
+              for (let i = 0; i < navDivs.length; i++) {
+                const el = navDivs[i];
+                if (el.childElementCount > 6 || el.getAttribute('data-dy-cc-hide')) continue;
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (txt.length === 0 || txt.length > 24 || !DOWNLOAD_TEXT_RE.test(txt)) continue;
+                if (!isProtectedCleanNode(el) && !el.querySelector(SIDEBAR_CORE_LINKS_SELECTOR)) {
+                  el.setAttribute('data-dy-cc-hide', 'download');
+                }
+              }
+            }
+            // Replaces CSS [data-e2e="douyin-navigation"] li:has(> a[href*=...])
+            if (p.cleanSidebarExtra) {
+              const extraLinks = nav.querySelectorAll(SIDEBAR_EXTRA_LINKS_SELECTOR);
+              for (let i = 0; i < extraLinks.length; i++) {
+                const li = extraLinks[i].parentElement;
+                if (
+                  li &&
+                  li.tagName === 'LI' &&
+                  li.getAttribute('data-dy-cc-hide') !== 'sidebar' &&
+                  !isProtectedCleanNode(li) &&
+                  !li.querySelector(SIDEBAR_CORE_LINKS_SELECTOR)
+                ) {
+                  li.setAttribute('data-dy-cc-hide', 'sidebar');
+                }
+              }
+            }
+          }
         }
-        const txt = (tag.textContent || '').trim();
-        const isShopChip =
-          !txt.includes('合集') &&
-          (/购物|小黄车|商品|广告|赞助|同款|去看看/.test(txt) || !!tag.querySelector('[data-e2e*="shop"], [data-e2e*="cart"]'));
-        if (isShopChip) {
-          tag.setAttribute('data-dy-cc-hide', 'shop');
-        } else if (tag.getAttribute('data-dy-cc-hide') === 'shop') {
-          tag.removeAttribute('data-dy-cc-hide');
+      } catch (_) {}
+    }
+
+    // 3. Shopping / ad chips inside .under-title-tag (ONLY when cleanShopPromo is ON; never hide "合集")
+    if (p.cleanShopPromo) {
+      try {
+        const tags = document.querySelectorAll('.under-title-tag');
+        for (let i = 0; i < tags.length; i++) {
+          const tag = tags[i];
+          if (
+            tag.closest('[data-e2e="im-dialog"], .dy-cc-dock, .dy-cc-settings-drawer, .dy-im-float-win') ||
+            tag.querySelector('[data-e2e="video-desc"], [data-e2e="feed-video-nickname"], [data-e2e="im-dialog"], [data-e2e="im-entry"]')
+          ) {
+            continue;
+          }
+          const txt = (tag.textContent || '').trim();
+          const isShopChip =
+            !txt.includes('合集') &&
+            (/购物|小黄车|商品|广告|赞助|同款|去看看/.test(txt) || !!tag.querySelector('[data-e2e*="shop"], [data-e2e*="cart"]'));
+          if (isShopChip) {
+            tag.setAttribute('data-dy-cc-hide', 'shop');
+          } else if (tag.getAttribute('data-dy-cc-hide') === 'shop') {
+            tag.removeAttribute('data-dy-cc-hide');
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
   }
 
-  function scheduleCleanUiScan() {
+  function scheduleCleanUiScan(force = false) {
+    if (force) {
+      lastScannedNavSig = '';
+      lastScannedHeaderSig = '';
+    }
     if (cleanScanTimer) return;
     cleanScanTimer = setTimeout(() => {
       cleanScanTimer = 0;
-      scanCleanUiTargets();
+      if (!document.hidden) scanCleanUiTargets({ force });
     }, 350);
   }
 
@@ -369,10 +427,12 @@
     root.classList.toggle('dy-cc-clean-hotsearch', !!p.cleanHotSearch);
     root.classList.toggle('dy-cc-clean-shop', !!p.cleanShopPromo);
     root.classList.toggle('dy-cc-clean-sidebar', !!p.cleanSidebarExtra);
+    lastScannedNavSig = '';
+    lastScannedHeaderSig = '';
     if (document.body) {
-      scanCleanUiTargets();
+      scanCleanUiTargets({ force: true });
     } else {
-      scheduleCleanUiScan();
+      scheduleCleanUiScan(true);
     }
   }
 
@@ -388,6 +448,10 @@
 
   function getPrefs() {
     return clonePrefs(currentPrefs);
+  }
+
+  function getPrefsReadonly() {
+    return currentPrefs;
   }
 
   function getPref(key) {
@@ -557,15 +621,19 @@
     recentFriends = nextList;
     saveRecentFriends(recentFriends);
 
-    // Keep pinned friend avatar/name fresh if already pinned
+    // Keep pinned friend avatar/name fresh without colliding two distinct friends who share a name
+    const mergedIsSynthetic = merged.convId.startsWith('name:');
     const pinnedIdx = currentPrefs.pinnedFriends.findIndex(
-      (f) => f.convId === merged.convId || f.name === merged.name
+      (f) =>
+        f.convId === merged.convId ||
+        (f.name === merged.name && (f.convId.startsWith('name:') || mergedIsSynthetic))
     );
     if (pinnedIdx >= 0) {
       const pinned = currentPrefs.pinnedFriends[pinnedIdx];
-      if (pinned.convId !== merged.convId || pinned.name !== merged.name || (merged.avatar && pinned.avatar !== merged.avatar)) {
+      const nextConvId = pinned.convId.startsWith('name:') && !mergedIsSynthetic ? merged.convId : pinned.convId;
+      if (pinned.convId !== nextConvId || pinned.name !== merged.name || (merged.avatar && pinned.avatar !== merged.avatar)) {
         const nextPinned = currentPrefs.pinnedFriends.map((f, i) =>
-          i === pinnedIdx ? { convId: merged.convId, name: merged.name, avatar: merged.avatar || f.avatar } : { ...f }
+          i === pinnedIdx ? { convId: nextConvId, name: merged.name, avatar: merged.avatar || f.avatar } : { ...f }
         );
         updatePrefs({ pinnedFriends: nextPinned });
       }
@@ -589,7 +657,12 @@
     const clean = sanitizeFriendEntry(entry);
     if (!clean) return false;
     const list = currentPrefs.pinnedFriends.map((f) => ({ ...f }));
-    const idx = list.findIndex((f) => f.convId === clean.convId || f.name === clean.name);
+    const cleanIsSynthetic = clean.convId.startsWith('name:');
+    const idx = list.findIndex(
+      (f) =>
+        f.convId === clean.convId ||
+        (f.name === clean.name && (f.convId.startsWith('name:') || cleanIsSynthetic))
+    );
     if (idx >= 0) {
       list.splice(idx, 1);
       updatePrefs({ pinnedFriends: list });
@@ -633,10 +706,75 @@
   applyCleanUiClasses(currentPrefs);
 
   // =========================================================
-  // Video Discovery, Modal Detection & AwemeId Extraction
+  // Shared Fiber, Video Discovery, Modal Detection & AwemeId Helpers
   // =========================================================
 
   const customAwemeExtractors = [];
+  let cachedFiberKey = '';
+
+  function getReactFiber(el) {
+    if (!el) return null;
+    if (typeof API.getReactFiber === 'function') {
+      try {
+        const res = API.getReactFiber(el);
+        if (res) return res;
+      } catch (_) {}
+    }
+    try {
+      if (cachedFiberKey && cachedFiberKey in el) return el[cachedFiberKey];
+      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+      if (key) {
+        cachedFiberKey = key;
+        return el[key];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function findFiberItem(node, opts = {}) {
+    if (!node) return null;
+    const maxSteps = Number.isFinite(opts.steps) ? opts.steps : 24;
+    const candidates = [];
+    let domCur = node;
+    for (let d = 0; d < 10 && domCur && domCur !== document.body; d++, domCur = domCur.parentElement) {
+      const f = getReactFiber(domCur);
+      if (f) {
+        candidates.push(f);
+        break;
+      }
+    }
+    if (typeof node.closest === 'function') {
+      const slideHost = node.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]');
+      if (slideHost) {
+        const sf = getReactFiber(slideHost);
+        if (sf && !candidates.includes(sf)) candidates.push(sf);
+      }
+    }
+
+    for (let c = 0; c < candidates.length; c++) {
+      let f = candidates[c];
+      for (let step = 0; step < maxSteps && f; step++, f = f.return) {
+        const p = f.memoizedProps;
+        if (!p || typeof p !== 'object') continue;
+        const cand = p.item || p.slideData || p.awemeInfo || p.awemeDetail || p.data;
+        if (
+          cand &&
+          typeof cand === 'object' &&
+          ('awemeId' in cand ||
+            'aweme_id' in cand ||
+            'awemeType' in cand ||
+            'aweme_type' in cand ||
+            'cellRoom' in cand ||
+            'isAds' in cand ||
+            'rawAdData' in cand ||
+            'video' in cand)
+        ) {
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
 
   function registerAwemeIdExtractor(fn) {
     if (typeof fn !== 'function') return () => {};
@@ -651,6 +789,21 @@
     if (val === null || val === undefined) return false;
     const s = String(val).trim();
     return AWEME_ID_RE.test(s);
+  }
+
+  function isElementVisible(el, minSize = 10) {
+    if (!el || !el.isConnected) return false;
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.width < minSize || r.height < minSize) return false;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.02) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function collectVideos(root = document) {
@@ -669,7 +822,7 @@
     };
     pushFrom(root);
 
-    // Fallback scan for shadow roots (e.g., xgplayer or portal wrappers) only if needed or shallow hosts
+    // Fallback scan for shadow roots (e.g., xgplayer or portal wrappers) only if needed
     if (found.length === 0 && root === document) {
       try {
         const hosts = document.querySelectorAll('xg-video-container, [class*="player"], [class*="video"]');
@@ -683,6 +836,7 @@
 
   const HIDDEN_VIDEO_TRAP_SELECTOR = '.__pre_create_player__, .LivePlayer_PreCreatePlayer, .hideXgVideo';
   const MODAL_CONTAINER_SELECTOR = '[data-e2e="modal-video-container"], .modalPlayer';
+  const videoInModalCache = new WeakMap(); // videoEl -> { parent: Element|null, val: boolean }
 
   function isHiddenVideoTrap(videoEl) {
     if (!videoEl || !videoEl.isConnected) return true;
@@ -693,15 +847,35 @@
     return false;
   }
 
-  function isModalVideoOpen() {
+  function isInsideModal(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    return !!el.closest(MODAL_CONTAINER_SELECTOR);
+  }
+
+  function getModalRootWithRect() {
     try {
-      const m = document.querySelector('[data-e2e="modal-video-container"]');
-      if (!m) return false;
-      const r = m.getBoundingClientRect();
-      return r.width > 120 && r.height > 120;
-    } catch (_) {
-      return false;
-    }
+      const modals = document.querySelectorAll(MODAL_CONTAINER_SELECTOR);
+      for (let i = 0; i < modals.length; i++) {
+        const m = modals[i];
+        if (!m || !m.isConnected) continue;
+        const r = m.getBoundingClientRect();
+        if (r.width < 80 || r.height < 80) continue;
+        const cs = getComputedStyle(m);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.02) {
+          continue;
+        }
+        return { el: m, rect: r };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function getModalRoot() {
+    return getModalRootWithRect()?.el || null;
+  }
+
+  function isModalVideoOpen() {
+    return !!getModalRoot();
   }
 
   function isVideoInModal(videoEl) {
@@ -709,7 +883,11 @@
     try {
       if (videoEl.closest(MODAL_CONTAINER_SELECTOR)) return true;
       if (videoEl.closest('[role="dialog"], [aria-modal="true"]')) return true;
-      let cur = videoEl.parentElement;
+      const parent = videoEl.parentElement;
+      const cached = videoInModalCache.get(videoEl);
+      if (cached && cached.parent === parent) return cached.val;
+      let val = false;
+      let cur = parent;
       for (let i = 0; i < 14 && cur && cur !== document.body; i++, cur = cur.parentElement) {
         const cs = getComputedStyle(cur);
         if (cs.position === 'fixed') {
@@ -717,17 +895,95 @@
           if (!Number.isNaN(z) && z >= 50) {
             const r = cur.getBoundingClientRect();
             if (r.width >= window.innerWidth * 0.45 && r.height >= window.innerHeight * 0.45) {
-              return true;
+              val = true;
+              break;
             }
           }
         }
       }
+      videoInModalCache.set(videoEl, { parent, val });
+      return val;
     } catch (_) {}
     return false;
   }
 
-  function makeVideoContext(v, isModal, score = 1000) {
+  function probeCommentDrawer(scopeRoot, excludeModal = false) {
+    const root = scopeRoot || document;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let commentList = null;
+    let fallbackList = null;
+    let open = false;
+
+    try {
+      const targets = root.querySelectorAll(
+        '[data-e2e="comment-list"], #merge-all-comment-container, #videoSideCard'
+      );
+      for (let i = 0; i < targets.length; i++) {
+        const el = targets[i];
+        if (!el.isConnected) continue;
+        if (scopeRoot && scopeRoot !== document && !scopeRoot.contains(el)) continue;
+        if (excludeModal && isInsideModal(el)) continue;
+        const r = el.getBoundingClientRect();
+        // CRITICAL: collapsed comment-list stays mounted at rect.width === 23
+        if (r.width <= 120 || r.height <= 120) continue;
+        try {
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.05) {
+            continue;
+          }
+        } catch (_) {}
+        open = true;
+        if (el.getAttribute('data-e2e') === 'comment-list') {
+          if (!fallbackList) fallbackList = el;
+          if (!commentList && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
+            commentList = el;
+          }
+        }
+      }
+    } catch (_) {}
+
+    return { open, commentList: commentList || fallbackList };
+  }
+
+  function isCommentDrawerOpen(opts = {}) {
+    if (opts instanceof Element) {
+      return probeCommentDrawer(opts, false).open;
+    }
+    const scope = opts && opts.scope instanceof Element ? opts.scope : document;
+    const excludeModal = !!(opts && opts.excludeModal);
+    return probeCommentDrawer(scope, excludeModal).open;
+  }
+
+  function getVisibleVideoRect(v, minHeight = 100) {
+    if (!v || isHiddenVideoTrap(v)) return null;
     const r = v.getBoundingClientRect();
+    if (r.width < 100 || r.height < minHeight) return null;
+    if (r.bottom < 0 || r.top > (window.innerHeight || 720)) return null;
+    if (r.top < -200) return null;
+    try {
+      const cs = getComputedStyle(v);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+        return null;
+      }
+    } catch (_) {}
+    return r;
+  }
+
+  function makeVideoContext(v, isModal, score = 1000, preRect = null) {
+    const r = preRect || v.getBoundingClientRect();
+    const slideRoot =
+      v.closest('[data-e2e="feed-active-video"]') ||
+      v.closest('[data-e2e="feed-item"]') ||
+      v.closest(MODAL_CONTAINER_SELECTOR) ||
+      v.closest('.xgplayer, .douyin-player') ||
+      v.parentElement;
+    const outerRoot =
+      v.closest('[data-e2e="feed-item"], [data-e2e="modal-video-container"], .modalPlayer, .basePlayerContainer') ||
+      slideRoot;
+    const playerRoot =
+      v.closest('.xgplayer, .douyin-player, [data-e2e="feed-active-video"]') ||
+      slideRoot;
     return {
       video: v,
       rect: r,
@@ -736,49 +992,36 @@
       container:
         v.closest('[data-e2e="feed-active-video"], .xgplayer, .douyin-player, [class*="player"]') ||
         v.parentElement,
+      slideRoot,
+      outerRoot,
+      playerRoot,
       score,
     };
   }
 
-  function isVisibleVideoEl(v, minHeight = 100) {
-    if (!v || isHiddenVideoTrap(v)) return false;
-    const r = v.getBoundingClientRect();
-    if (r.width < 100 || r.height < minHeight) return false;
-    if (r.bottom < 0 || r.top > (window.innerHeight || 720)) return false;
-    if (r.top < -200) return false;
-    try {
-      const cs = getComputedStyle(v);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
-        return false;
-      }
-    } catch (_) {}
-    return true;
-  }
-
-  function getActiveVideoContext(opts = {}) {
+  function computeActiveVideoContext(opts = {}) {
     const hasCustomContainer = !!(opts && opts.container && opts.container.querySelectorAll);
     const container = hasCustomContainer ? opts.container : document;
     const preferModal = opts.preferModal !== false;
 
     // Priority 1: IM / Detail Video Modal FIRST (background feed video stays mounted behind modal!)
     if (!hasCustomContainer && preferModal) {
-      const modalRoot = document.querySelector('[data-e2e="modal-video-container"]');
+      const modalRoot = getModalRoot();
       if (modalRoot) {
-        const mr = modalRoot.getBoundingClientRect();
-        if (mr.width > 120 && mr.height > 120) {
-          const modalActive = modalRoot.querySelector('[data-e2e="feed-active-video"] video');
-          if (isVisibleVideoEl(modalActive, 100)) {
-            return makeVideoContext(modalActive, true, 2000);
-          }
-          const modalVideos = modalRoot.querySelectorAll('video');
-          for (let i = 0; i < modalVideos.length; i++) {
-            if (isVisibleVideoEl(modalVideos[i], 100)) {
-              return makeVideoContext(modalVideos[i], true, 1800);
-            }
-          }
-          // Photo-album modal (type 77, .hideXgVideo): do not fall through to hidden background feed video
-          return null;
+        const modalActive = modalRoot.querySelector('[data-e2e="feed-active-video"] video');
+        const activeRect = getVisibleVideoRect(modalActive, 100);
+        if (activeRect) {
+          return makeVideoContext(modalActive, true, 2000, activeRect);
         }
+        const modalVideos = modalRoot.querySelectorAll('video');
+        for (let i = 0; i < modalVideos.length; i++) {
+          const mr = getVisibleVideoRect(modalVideos[i], 100);
+          if (mr) {
+            return makeVideoContext(modalVideos[i], true, 1800, mr);
+          }
+        }
+        // Photo-album modal (type 77, .hideXgVideo): do not fall through to hidden background feed video
+        return null;
       }
     }
 
@@ -786,9 +1029,10 @@
     const activeSlides = container.querySelectorAll('[data-e2e="feed-active-video"] video');
     for (let i = 0; i < activeSlides.length; i++) {
       const v = activeSlides[i];
-      if (!preferModal && v.closest(MODAL_CONTAINER_SELECTOR)) continue;
-      if (isVisibleVideoEl(v, 100)) {
-        return makeVideoContext(v, isVideoInModal(v), 1500);
+      if (!preferModal && isInsideModal(v)) continue;
+      const r = getVisibleVideoRect(v, 100);
+      if (r) {
+        return makeVideoContext(v, preferModal ? isVideoInModal(v) : false, 1500, r);
       }
     }
 
@@ -808,7 +1052,7 @@
     for (let i = 0; i < videos.length; i++) {
       const v = videos[i];
       if (isHiddenVideoTrap(v)) continue;
-      if (!preferModal && v.closest(MODAL_CONTAINER_SELECTOR)) continue;
+      if (!preferModal && isInsideModal(v)) continue;
 
       const r = v.getBoundingClientRect();
       if (r.width < 100 || r.height <= 100) continue;
@@ -831,7 +1075,7 @@
       } catch (_) {}
 
       const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
-      const isModal = isVideoInModal(v);
+      const isModal = preferModal ? isVideoInModal(v) : false;
       const cx = r.left + r.width * 0.5;
       const cy = r.top + r.height * 0.5;
       const distNorm = Math.hypot((cx - vcx) / vw, (cy - vcy) / vh);
@@ -848,11 +1092,20 @@
 
       if (score > bestScore) {
         bestScore = score;
-        best = makeVideoContext(v, isModal, score);
+        best = makeVideoContext(v, isModal, score, r);
       }
     }
 
     return best;
+  }
+
+  function getActiveVideoContext(opts = {}) {
+    const hasCustomContainer = !!(opts && opts.container && opts.container.querySelectorAll);
+    const preferModal = opts.preferModal !== false;
+    if (!hasCustomContainer && preferModal && !opts.bypassBus && busReady) {
+      return bus.getSnapshot({ maxAgeMs: 120 }).videoCtx;
+    }
+    return computeActiveVideoContext(opts);
   }
 
   function getActiveVideo(opts = {}) {
@@ -861,38 +1114,46 @@
   }
 
   // Handles MSE douyin-player videos where video.duration === Infinity
-  function getVideoDuration(videoEl) {
+  function getVideoDuration(videoEl, opts = {}) {
     const v = videoEl || getActiveVideo();
     if (!v) return 0;
     if (Number.isFinite(v.duration) && v.duration > 0) {
       return v.duration;
     }
+    // Positive match on window.player only (never leak background feed duration into modal)
     try {
       const wp = window.player;
-      if (wp && Number.isFinite(wp.duration) && wp.duration > 0) {
-        if (!wp.video || wp.video === v || wp.media === v) {
-          return wp.duration;
+      if (wp && (wp.video === v || wp.media === v) && Number.isFinite(wp.duration) && wp.duration > 0) {
+        return wp.duration;
+      }
+    } catch (_) {}
+    const sd = opts && opts.slideData;
+    if (sd && typeof sd === 'object') {
+      const sdVideoMs = sd.video?.duration;
+      if (Number.isFinite(sdVideoMs) && sdVideoMs > 0) return sdVideoMs / 1000;
+      const sdRaw = sd.duration;
+      if (Number.isFinite(sdRaw) && sdRaw > 0) return sdRaw > 1000 ? sdRaw / 1000 : sdRaw;
+    }
+    try {
+      const slide = v.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]') || v;
+      const item = findFiberItem(slide, { steps: 24 });
+      if (item) {
+        const videoDurMs = item.video?.duration;
+        if (Number.isFinite(videoDurMs) && videoDurMs > 0) {
+          return videoDurMs / 1000;
+        }
+        const rawDur = item.duration;
+        if (Number.isFinite(rawDur) && rawDur > 0) {
+          return rawDur > 1000 ? rawDur / 1000 : rawDur;
         }
       }
     } catch (_) {}
-    if (typeof API.getReactFiber === 'function') {
-      try {
-        const slide = v.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]') || v;
-        let f = API.getReactFiber(slide);
-        for (let step = 0; step < 24 && f; step++, f = f.return) {
-          const props = f.memoizedProps;
-          const item = props?.item || props?.slideData || props?.awemeInfo;
-          const videoDurMs = item?.video?.duration;
-          if (Number.isFinite(videoDurMs) && videoDurMs > 0) {
-            return videoDurMs / 1000;
-          }
-          const rawDur = item?.duration;
-          if (Number.isFinite(rawDur) && rawDur > 0) {
-            return rawDur > 1000 ? rawDur / 1000 : rawDur;
-          }
-        }
-      } catch (_) {}
-    }
+    try {
+      if (v.seekable && v.seekable.length > 0) {
+        const end = v.seekable.end(v.seekable.length - 1);
+        if (Number.isFinite(end) && end > 0) return end;
+      }
+    } catch (_) {}
     return 0;
   }
 
@@ -929,10 +1190,46 @@
 
   function extractAwemeIdFromClassName(el) {
     if (!el || typeof el.className !== 'string') return null;
-    const m = el.className.match(/\bvideo_(\d{15,22})\b/);
+    const m = el.className.match(VIDEO_CLASS_ID_RE);
     if (m && isValidAwemeId(m[1])) return m[1];
-    const u = el.className.match(/playclarity-setting-unique-(\d{15,22})-/);
+    const u = el.className.match(CLARITY_ID_RE);
     if (u && isValidAwemeId(u[1])) return u[1];
+    return null;
+  }
+
+  function extractAwemeIdFromScope(scope, opts = {}) {
+    const sd = opts && opts.slideData;
+    if (sd && typeof sd === 'object') {
+      const direct = sd.awemeId || sd.aweme_id || sd.itemId || sd.item_id;
+      if (isValidAwemeId(direct)) return String(direct).trim();
+    }
+    if (!scope || !scope.isConnected) return null;
+    try {
+      if (scope.getAttribute) {
+        const selfVid = scope.getAttribute('data-e2e-vid');
+        if (isValidAwemeId(selfVid)) return selfVid.trim();
+      }
+      const fromSelfCls = extractAwemeIdFromClassName(scope);
+      if (fromSelfCls) return fromSelfCls;
+
+      const activeVidNode = scope.querySelector('[data-e2e="feed-active-video"][data-e2e-vid], [data-e2e-vid]');
+      if (activeVidNode) {
+        const v = activeVidNode.getAttribute('data-e2e-vid');
+        if (isValidAwemeId(v)) return v.trim();
+      }
+      const infoNode = scope.querySelector('[data-e2e="video-info"][data-e2e-aweme-id], [data-aweme-id]');
+      if (infoNode) {
+        const v = infoNode.getAttribute('data-e2e-aweme-id') || infoNode.getAttribute('data-aweme-id');
+        if (isValidAwemeId(v)) return v.trim();
+      }
+      const vidClassHost = scope.querySelector('#sliderVideo, .basePlayerContainer, [class*="video_"]');
+      const fromVidCls = extractAwemeIdFromClassName(vidClassHost);
+      if (fromVidCls) return fromVidCls;
+
+      const clarityNode = scope.querySelector('[class*="playclarity-setting-unique-"]');
+      const fromClarity = extractAwemeIdFromClassName(clarityNode);
+      if (fromClarity) return fromClarity;
+    } catch (_) {}
     return null;
   }
 
@@ -953,18 +1250,8 @@
       const slide = target.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]');
 
       if (slide) {
-        const vid = slide.getAttribute('data-e2e-vid');
-        if (isValidAwemeId(vid)) return vid.trim();
-        const fromSlideClass = extractAwemeIdFromClassName(slide);
-        if (fromSlideClass) return fromSlideClass;
-        const infoNode = slide.querySelector('[data-e2e="video-info"][data-e2e-aweme-id], [data-aweme-id]');
-        if (infoNode) {
-          const infoId = infoNode.getAttribute('data-e2e-aweme-id') || infoNode.getAttribute('data-aweme-id');
-          if (isValidAwemeId(infoId)) return infoId.trim();
-        }
-        const clarityNode = slide.querySelector('[class*="playclarity-setting-unique-"]');
-        const fromClarity = extractAwemeIdFromClassName(clarityNode);
-        if (fromClarity) return fromClarity;
+        const fromScope = extractAwemeIdFromScope(slide);
+        if (fromScope) return fromScope;
       }
 
       if (inModal) {
@@ -986,27 +1273,654 @@
       }
 
       // 3. React Fiber walk up from active slide / video
-      if (typeof API.getReactFiber === 'function') {
-        try {
-          let f = API.getReactFiber(slide || target);
-          for (let step = 0; step < 28 && f; step++, f = f.return) {
-            const fromProps = extractAwemeIdFromObject(f.memoizedProps, 0);
-            if (fromProps) return fromProps;
-            if (f.key && isValidAwemeId(f.key)) return String(f.key).trim();
-          }
-        } catch (_) {}
-      }
+      try {
+        let f = getReactFiber(slide || target);
+        for (let step = 0; step < 28 && f; step++, f = f.return) {
+          const fromProps = extractAwemeIdFromObject(f.memoizedProps, 0);
+          if (fromProps) return fromProps;
+          if (f.key && isValidAwemeId(f.key)) return String(f.key).trim();
+        }
+      } catch (_) {}
     }
 
     // 4. Fallback for photo-album modal slide attr & URL (?modal_id= / /video/<id> / /note/<id>)
     if (!target) {
-      const modalSlide = document.querySelector('[data-e2e="modal-video-container"] [data-e2e="feed-active-video"][data-e2e-vid]');
-      if (modalSlide) {
-        const mvid = modalSlide.getAttribute('data-e2e-vid');
-        if (isValidAwemeId(mvid)) return mvid.trim();
+      const modalRoot = getModalRoot();
+      if (modalRoot) {
+        const fromModal = extractAwemeIdFromScope(modalRoot);
+        if (fromModal) return fromModal;
       }
     }
     return extractAwemeIdFromUrl(window.location.href);
+  }
+
+  // =========================================================
+  // Shared Runtime Bus (`v2.bus`):
+  //   - Single document.hidden-aware heartbeat (1000ms, 0 Hz when hidden)
+  //   - Single document.body MutationObserver (bitmask-classified, hidden-paused)
+  //   - Shared cached ActiveSnapshot (deduplicates DOM/layout/fiber scans across all v2 modules)
+  //   - Demand-attached capture media event hub
+  // =========================================================
+
+  const MUT_SLIDE = 1;
+  const MUT_CLEAN_UI = 2;
+  const MUT_IM = 4;
+  const MUT_COMMENT = 8;
+  const MUT_ALL = MUT_SLIDE | MUT_CLEAN_UI | MUT_IM | MUT_COMMENT;
+
+  const awemeIdMemo = new WeakMap(); // (video|slideRoot) -> { href, src, dataVid, slideRoot, awemeId, ts }
+  const durationMemo = new WeakMap(); // video -> { sig, dur }
+
+  let busReady = false;
+  let busSeq = 0;
+  let lastSnapshot = null;
+  let busHeartbeatTimer = 0;
+  let busLastTickTs = performance.now();
+  let busObserver = null;
+  let busMutTimer = 0;
+  let busPendingMutFlags = 0;
+  let busDirtyWhileHidden = false;
+  let busRefreshTimer = 0;
+
+  let lastEmittedVideo = null;
+  let lastEmittedSig = '';
+  let lastEmittedIsModal = false;
+  let lastEmittedModalRoot = null;
+  let lastEmittedImList = null;
+  let lastEmittedCommentOpen = false;
+  let lastEmittedCommentList = null;
+
+  const activeVideoListeners = new Set();
+  const modalListeners = new Set();
+  const commentDrawerListeners = new Set();
+  const imListListeners = new Set();
+  const visibilityListeners = new Set();
+  const domMutationListeners = new Set(); // { fn, mask }
+  const tickListeners = new Set();
+  const mediaListenerSets = new Map(); // eventType -> Set<fn>
+  const mediaAttachedHandlers = new Map(); // eventType -> handler
+
+  function getImListFast() {
+    const fast = document.getElementsByClassName('messageMessageListlist');
+    if (fast.length > 0 && fast[0].isConnected) return fast[0];
+    if (typeof API.getPrimaryList === 'function') {
+      const l = API.getPrimaryList();
+      if (l && l.isConnected) return l;
+    }
+    return null;
+  }
+
+  function findMainSlideList() {
+    const active = document.querySelector('[data-e2e="slideList"][data-active="true"]');
+    if (active && !isInsideModal(active) && isElementVisible(active, 120)) return active;
+    const rec = document.querySelector('#slidelist.recommend-slidelist');
+    if (rec && !isInsideModal(rec) && isElementVisible(rec, 120)) return rec;
+    const candidates = document.querySelectorAll('[data-e2e="slideList"]');
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!isInsideModal(el) && isElementVisible(el, 120)) return el;
+    }
+    return null;
+  }
+
+  function findVisibleFeedItemInSlideList(slideList) {
+    if (!slideList || !slideList.isConnected) return null;
+    const items = slideList.querySelectorAll('[data-e2e="feed-item"]');
+    const vh = window.innerHeight || 720;
+    let best = null;
+    let bestDiff = Infinity;
+    for (let i = 0; i < items.length; i++) {
+      const el = items[i];
+      if (!el.isConnected || isInsideModal(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height < 120 || r.bottom <= 60 || r.top >= vh - 60) continue;
+      const diff = Math.abs(r.top - 56);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  function resolveMemoizedAwemeId(video, slideRoot, isModal, modalRoot, force = false) {
+    const keyNode = video || slideRoot || modalRoot;
+    const href = window.location.href;
+    const src = video ? (video.currentSrc || video.src || '') : '';
+    const dataVid =
+      (slideRoot && slideRoot.getAttribute ? slideRoot.getAttribute('data-e2e-vid') || '' : '') ||
+      (modalRoot && modalRoot.getAttribute ? modalRoot.getAttribute('data-e2e-vid') || '' : '');
+    const now = performance.now();
+
+    if (!force && keyNode) {
+      const cached = awemeIdMemo.get(keyNode);
+      if (
+        cached &&
+        cached.href === href &&
+        cached.src === src &&
+        cached.dataVid === dataVid &&
+        cached.slideRoot === slideRoot &&
+        now - cached.ts < 3000
+      ) {
+        return cached.awemeId;
+      }
+    }
+
+    let id = null;
+    if (isModal) {
+      const activeInModal = modalRoot?.querySelector?.('[data-e2e="feed-active-video"]');
+      id =
+        extractAwemeIdFromScope(activeInModal || modalRoot) ||
+        extractAwemeIdFromUrl(href) ||
+        (video ? extractAwemeId(video) : null);
+      if (!id && activeInModal) {
+        const fiberItem = findFiberItem(activeInModal, { steps: 20 });
+        const fid = fiberItem?.awemeId || fiberItem?.aweme_id || fiberItem?.itemId;
+        if (isValidAwemeId(fid)) id = String(fid).trim();
+      }
+    } else if (video) {
+      id = extractAwemeId(video);
+    } else if (slideRoot) {
+      id = extractAwemeIdFromScope(slideRoot);
+    }
+
+    const cleanId = isValidAwemeId(id) ? String(id).trim() : null;
+    if (keyNode) {
+      if (cleanId) {
+        awemeIdMemo.set(keyNode, { href, src, dataVid, slideRoot, awemeId: cleanId, ts: now });
+      } else {
+        awemeIdMemo.delete(keyNode);
+      }
+    }
+    return cleanId;
+  }
+
+  function computeSnapshot(reason = 'manual', force = false) {
+    const now = performance.now();
+    const hidden = !!document.hidden;
+    const modalHit = getModalRootWithRect();
+    const modalRoot = modalHit ? modalHit.el : null;
+    const isModal = !!modalRoot;
+    const modalRect = modalHit ? modalHit.rect : null;
+
+    let videoCtx = null;
+    if (isModal) {
+      const modalActive = modalRoot.querySelector('[data-e2e="feed-active-video"] video');
+      const activeRect = getVisibleVideoRect(modalActive, 100);
+      if (activeRect) {
+        videoCtx = makeVideoContext(modalActive, true, 2000, activeRect);
+      } else {
+        const modalVideos = modalRoot.querySelectorAll('video');
+        for (let i = 0; i < modalVideos.length; i++) {
+          const r = getVisibleVideoRect(modalVideos[i], 100);
+          if (r) {
+            videoCtx = makeVideoContext(modalVideos[i], true, 1800, r);
+            break;
+          }
+        }
+      }
+    } else {
+      videoCtx = computeActiveVideoContext({ preferModal: false });
+    }
+
+    const video = videoCtx ? videoCtx.video : null;
+    const videoRect = videoCtx ? videoCtx.rect : null;
+    const isPlaying = videoCtx ? videoCtx.isPlaying : false;
+    const isPhotoAlbum =
+      isModal &&
+      !video &&
+      !!modalRoot.querySelector('.hideXgVideo, [class*="album"], [class*="gallery"], [class*="imageSlider"]');
+
+    const slideList = !isModal ? findMainSlideList() : null;
+    let slideRoot = null;
+    let outerRoot = null;
+    let playerRoot = null;
+    let slideEl = null;
+
+    if (videoCtx) {
+      slideRoot = videoCtx.slideRoot;
+      outerRoot = videoCtx.outerRoot;
+      playerRoot = videoCtx.playerRoot;
+      slideEl = video.closest('[data-e2e="feed-item"]') || slideRoot;
+    } else if (isModal && modalRoot) {
+      slideRoot = modalRoot.querySelector('[data-e2e="feed-active-video"], #slidelist') || modalRoot;
+      outerRoot = modalRoot;
+      playerRoot = slideRoot;
+      slideEl = slideRoot;
+    } else if (slideList) {
+      slideEl = findVisibleFeedItemInSlideList(slideList);
+      slideRoot = slideEl;
+      outerRoot = slideEl;
+      playerRoot = slideEl;
+    }
+
+    const awemeId = resolveMemoizedAwemeId(video, slideRoot, isModal, modalRoot, force);
+    const sig = `${isModal ? 'm:' : 'f:'}${awemeId || video?.currentSrc || video?.src || (isPhotoAlbum ? 'album' : (slideEl ? 'slide' : 'none'))}`;
+    if (videoCtx) {
+      videoCtx.awemeId = awemeId;
+      videoCtx.sig = sig;
+    }
+
+    const imList = getImListFast();
+    const seq = ++busSeq;
+
+    let commentComputed = false;
+    let cachedCommentList = null;
+    let cachedCommentOpen = false;
+    const ensureComment = () => {
+      if (commentComputed) return;
+      commentComputed = true;
+      const res = probeCommentDrawer(isModal ? modalRoot : document, !isModal);
+      cachedCommentList = res.commentList;
+      cachedCommentOpen = res.open;
+    };
+
+    let clearComputed = false;
+    let cachedClearScreen = false;
+    const ensureClearScreen = () => {
+      if (clearComputed) return;
+      clearComputed = true;
+      cachedClearScreen =
+        isClearScreenActiveInScope(slideRoot) ||
+        (!!outerRoot && outerRoot !== slideRoot && isClearScreenActiveInScope(outerRoot));
+    };
+
+    let durComputed = false;
+    let cachedDuration = 0;
+    const getTrueDuration = () => {
+      if (durComputed && cachedDuration > 0) return cachedDuration;
+      durComputed = true;
+      if (!video) return 0;
+      const cached = durationMemo.get(video);
+      if (cached && cached.sig === sig && cached.dur > 0) {
+        cachedDuration = cached.dur;
+        return cachedDuration;
+      }
+      cachedDuration = getVideoDuration(video);
+      if (cachedDuration > 0) {
+        durationMemo.set(video, { sig, dur: cachedDuration });
+      }
+      return cachedDuration;
+    };
+
+    return {
+      seq,
+      ts: now,
+      reason,
+      hidden,
+      isModal,
+      modalRoot,
+      modalRect,
+      isPhotoAlbum,
+      video,
+      videoRect,
+      videoCtx,
+      isPlaying,
+      slideList,
+      slideEl,
+      slideRoot,
+      outerRoot,
+      playerRoot,
+      awemeId,
+      sig,
+      imList,
+      get commentList() {
+        ensureComment();
+        return cachedCommentList;
+      },
+      get commentOpen() {
+        ensureComment();
+        return cachedCommentOpen;
+      },
+      get clearScreen() {
+        ensureClearScreen();
+        return cachedClearScreen;
+      },
+      getCommentList() {
+        ensureComment();
+        return cachedCommentList;
+      },
+      isCommentDrawerOpen() {
+        ensureComment();
+        return cachedCommentOpen;
+      },
+      getTrueDuration,
+    };
+  }
+
+  function safeInvokeSet(set, ...args) {
+    for (const fn of set) {
+      try {
+        fn(...args);
+      } catch (_) {}
+    }
+  }
+
+  function emitSnapshotTransitions(snap, prev) {
+    if (snap.video !== lastEmittedVideo || snap.sig !== lastEmittedSig) {
+      lastEmittedVideo = snap.video;
+      lastEmittedSig = snap.sig;
+      safeInvokeSet(activeVideoListeners, snap, prev);
+    }
+    if (snap.isModal !== lastEmittedIsModal || snap.modalRoot !== lastEmittedModalRoot) {
+      lastEmittedIsModal = snap.isModal;
+      lastEmittedModalRoot = snap.modalRoot;
+      safeInvokeSet(modalListeners, snap, prev);
+    }
+    if (snap.imList !== lastEmittedImList) {
+      lastEmittedImList = snap.imList;
+      safeInvokeSet(imListListeners, snap, prev);
+    }
+    if (commentDrawerListeners.size > 0) {
+      const cOpen = snap.commentOpen;
+      const cList = snap.commentList;
+      if (cOpen !== lastEmittedCommentOpen || cList !== lastEmittedCommentList) {
+        lastEmittedCommentOpen = cOpen;
+        lastEmittedCommentList = cList;
+        safeInvokeSet(commentDrawerListeners, snap, prev);
+      }
+    }
+  }
+
+  function refreshSnapshot(reason = 'manual', force = false) {
+    const prev = lastSnapshot;
+    const snap = computeSnapshot(reason, force);
+    lastSnapshot = snap;
+    emitSnapshotTransitions(snap, prev);
+    return snap;
+  }
+
+  function getSnapshot(opts = {}) {
+    if (!opts.force && lastSnapshot) {
+      const maxAge = typeof opts.maxAgeMs === 'number' ? opts.maxAgeMs : 120;
+      if (performance.now() - lastSnapshot.ts <= maxAge) {
+        return lastSnapshot;
+      }
+    }
+    return refreshSnapshot(opts.reason || 'query', !!opts.force);
+  }
+
+  function invalidateBus(reason = 'invalidate') {
+    lastSnapshot = null;
+    if (!document.hidden) {
+      scheduleBusRefresh(0, reason);
+    }
+  }
+
+  function scheduleBusRefresh(delayMs = 80, reason = 'scheduled') {
+    if (document.hidden) {
+      busDirtyWhileHidden = true;
+      return;
+    }
+    if (busRefreshTimer && delayMs > 0) return;
+    clearTimeout(busRefreshTimer);
+    busRefreshTimer = setTimeout(() => {
+      busRefreshTimer = 0;
+      if (!document.hidden) refreshSnapshot(reason);
+    }, Math.max(0, delayMs));
+  }
+
+  function classifyNodeForMutFlags(n) {
+    let flags = 0;
+    const e2e = n.getAttribute ? n.getAttribute('data-e2e') || '' : '';
+    const id = n.id || '';
+    const cls = typeof n.className === 'string' ? n.className : '';
+    if (
+      e2e === 'comment-list' ||
+      id === 'videoSideCard' ||
+      id === 'merge-all-comment-container'
+    ) {
+      flags |= MUT_COMMENT;
+    }
+    if (e2e === 'im-dialog' || cls.includes('messageMessageListlist')) {
+      flags |= MUT_IM;
+    }
+    if (
+      n.tagName === 'HEADER' ||
+      e2e === 'douyin-navigation' ||
+      e2e === 'something-button' ||
+      cls.includes('under-title-tag')
+    ) {
+      flags |= MUT_CLEAN_UI;
+    }
+    if (n.childElementCount > 0) {
+      flags |= MUT_SLIDE;
+    }
+    return flags;
+  }
+
+  function flushBusMutations() {
+    busMutTimer = 0;
+    const flags = busPendingMutFlags;
+    busPendingMutFlags = 0;
+    if (!flags || document.hidden) return;
+    const snap = refreshSnapshot('mutation');
+    for (const entry of domMutationListeners) {
+      if ((flags & entry.mask) !== 0) {
+        try {
+          entry.fn(flags, snap);
+        } catch (_) {}
+      }
+    }
+  }
+
+  function onBusMutations(mutations) {
+    if (document.hidden) {
+      busDirtyWhileHidden = true;
+      busPendingMutFlags |= MUT_SLIDE | MUT_CLEAN_UI;
+      return;
+    }
+    let flags = 0;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      const t = m.target;
+      if (t instanceof Element && isInsideCompanionUi(t)) continue;
+      if (m.type === 'attributes') {
+        flags |= MUT_SLIDE;
+        if (t instanceof Element) {
+          flags |= classifyNodeForMutFlags(t);
+        }
+        continue;
+      }
+      if (t instanceof Element) {
+        if (t.tagName === 'HEADER' || t.closest('header, [data-e2e="douyin-navigation"], [data-e2e="video-info"]')) {
+          flags |= MUT_CLEAN_UI;
+        }
+        if (t.closest('[data-e2e="comment-list"], #videoSideCard, #merge-all-comment-container')) {
+          flags |= MUT_COMMENT;
+        }
+      }
+      const added = m.addedNodes;
+      for (let j = 0; j < added.length; j++) {
+        const n = added[j];
+        if (n.nodeType !== 1 || isInsideCompanionUi(n)) continue;
+        flags |= classifyNodeForMutFlags(n);
+      }
+      const removed = m.removedNodes;
+      for (let j = 0; j < removed.length; j++) {
+        const n = removed[j];
+        if (n.nodeType !== 1 || isInsideCompanionUi(n)) continue;
+        flags |= classifyNodeForMutFlags(n);
+      }
+    }
+    if (!flags) return;
+    busPendingMutFlags |= flags;
+    if (!busMutTimer) {
+      busMutTimer = setTimeout(flushBusMutations, 160);
+    }
+  }
+
+  function runBusTick(reason = 'tick') {
+    if (document.hidden) return;
+    const now = performance.now();
+    const dtSec = Math.max(0, Math.min(2.0, (now - busLastTickTs) / 1000));
+    busLastTickTs = now;
+    const snap = refreshSnapshot(reason);
+    safeInvokeSet(tickListeners, snap, { dtSec, reason });
+  }
+
+  function startBusHeartbeat() {
+    if (busHeartbeatTimer || document.hidden) return;
+    busLastTickTs = performance.now();
+    busHeartbeatTimer = setInterval(() => runBusTick('tick'), 1000);
+  }
+
+  function stopBusHeartbeat() {
+    if (busHeartbeatTimer) {
+      clearInterval(busHeartbeatTimer);
+      busHeartbeatTimer = 0;
+    }
+  }
+
+  function ensureMediaListenerAttached(type) {
+    if (mediaAttachedHandlers.has(type)) return;
+    const handler = (e) => {
+      const video = e.target;
+      if (!(video instanceof HTMLVideoElement)) return;
+      if (isHiddenVideoTrap(video)) return;
+      if (type === 'timeupdate' && document.hidden) return;
+      if (type === 'emptied' || type === 'loadstart' || type === 'loadedmetadata') {
+        awemeIdMemo.delete(video);
+        durationMemo.delete(video);
+      }
+      if (type === 'play' || type === 'loadedmetadata' || type === 'ended') {
+        scheduleBusRefresh(60, type);
+      }
+      const set = mediaListenerSets.get(type);
+      if (!set || set.size === 0) return;
+      const snap =
+        type === 'timeupdate'
+          ? (lastSnapshot || getSnapshot({ maxAgeMs: 250, reason: 'timeupdate' }))
+          : getSnapshot({ maxAgeMs: 120, reason: type });
+      safeInvokeSet(set, video, e, snap);
+    };
+    mediaAttachedHandlers.set(type, handler);
+    document.addEventListener(type, handler, true);
+  }
+
+  function detachMediaListenerIfUnused(type) {
+    if (type === 'play' || type === 'loadedmetadata') return;
+    const set = mediaListenerSets.get(type);
+    if (set && set.size > 0) return;
+    const handler = mediaAttachedHandlers.get(type);
+    if (handler) {
+      document.removeEventListener(type, handler, true);
+      mediaAttachedHandlers.delete(type);
+    }
+  }
+
+  const bus = {
+    MUT_SLIDE,
+    MUT_CLEAN_UI,
+    MUT_IM,
+    MUT_COMMENT,
+    MUT_ALL,
+    getSnapshot,
+    invalidate: invalidateBus,
+    scheduleRefresh: scheduleBusRefresh,
+    onActiveVideoChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      activeVideoListeners.add(fn);
+      return () => activeVideoListeners.delete(fn);
+    },
+    onModalChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      modalListeners.add(fn);
+      return () => modalListeners.delete(fn);
+    },
+    onCommentDrawerChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      commentDrawerListeners.add(fn);
+      return () => commentDrawerListeners.delete(fn);
+    },
+    onImListChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      imListListeners.add(fn);
+      return () => imListListeners.delete(fn);
+    },
+    onVisibilityChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      visibilityListeners.add(fn);
+      return () => visibilityListeners.delete(fn);
+    },
+    onDomMutation(fn, mask = MUT_ALL) {
+      if (typeof fn !== 'function') return () => {};
+      const entry = { fn, mask: typeof mask === 'number' ? mask : MUT_ALL };
+      domMutationListeners.add(entry);
+      return () => domMutationListeners.delete(entry);
+    },
+    onTick(fn) {
+      if (typeof fn !== 'function') return () => {};
+      tickListeners.add(fn);
+      return () => tickListeners.delete(fn);
+    },
+    onMedia(type, fn) {
+      if (!type || typeof fn !== 'function') return () => {};
+      let set = mediaListenerSets.get(type);
+      if (!set) {
+        set = new Set();
+        mediaListenerSets.set(type, set);
+      }
+      set.add(fn);
+      ensureMediaListenerAttached(type);
+      return () => {
+        set.delete(fn);
+        detachMediaListenerIfUnused(type);
+      };
+    },
+  };
+
+  function startBus() {
+    if (busReady) return;
+    busReady = true;
+
+    if (!busObserver && document.body) {
+      busObserver = new MutationObserver(onBusMutations);
+      busObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-e2e', 'data-e2e-vid', 'data-active', 'data-e2e-state'],
+      });
+    }
+
+    // Core play / loadedmetadata hooks keep active-video snapshot & awemeId memo fresh immediately
+    // (timeupdate remains 100% demand-attached via bus.onMedia)
+    ensureMediaListenerAttached('play');
+    ensureMediaListenerAttached('loadedmetadata');
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopBusHeartbeat();
+        clearTimeout(busMutTimer);
+        busMutTimer = 0;
+        clearTimeout(busRefreshTimer);
+        busRefreshTimer = 0;
+        safeInvokeSet(visibilityListeners, true, lastSnapshot);
+      } else {
+        busLastTickTs = performance.now();
+        const snap = refreshSnapshot('visibility');
+        if (busDirtyWhileHidden) {
+          busDirtyWhileHidden = false;
+          const flags = busPendingMutFlags || MUT_ALL;
+          busPendingMutFlags = 0;
+          for (const entry of domMutationListeners) {
+            if ((flags & entry.mask) !== 0) {
+              try {
+                entry.fn(flags, snap);
+              } catch (_) {}
+            }
+          }
+        }
+        safeInvokeSet(visibilityListeners, false, snap);
+        startBusHeartbeat();
+      }
+    });
+
+    if (!document.hidden) {
+      refreshSnapshot('init');
+      startBusHeartbeat();
+    }
   }
 
   function isTypingElement(el = document.activeElement) {
@@ -1024,7 +1938,7 @@
   function isInsideCompanionUi(target) {
     if (!target || typeof target.closest !== 'function') return false;
     return !!target.closest(
-      '.dy-cc-settings-drawer, .dy-cc-settings-backdrop, .dy-cc-dock, .dy-cc-hud-toast-host, .dy-cc-forward-pop, .dy-cc-queue-bar, .dy-im-float-win, .dy-im-float-ctx, .dy-im-anchor-toolbar, .dy-im-anchor-return-wrap'
+      '.dy-cc-settings-drawer, .dy-cc-settings-backdrop, .dy-cc-dock, .dy-cc-hud-toast-host, .dy-cc-corner-hud, .dy-cc-forward-pop, .dy-cc-queue-bar, .dy-im-float-win, .dy-im-float-ctx, .dy-im-anchor-toolbar, .dy-im-anchor-return-wrap'
     );
   }
 
@@ -1124,20 +2038,30 @@
   let toastHost = null;
   let activeToast = null;
   let activeToastTimer = 0;
+  let lastToastTopPx = -1;
 
-  function syncToastHostOffset(targetHost = toastHost) {
+  function syncToastHostOffset(targetHost = toastHost, knownTopBarBottom = null) {
     if (!targetHost) return;
     let desiredTop = 68;
-    if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
-      try {
-        const tr = dockTopEl.getBoundingClientRect();
-        if (tr.height > 0 && tr.bottom > 0) {
-          desiredTop = Math.max(68, Math.round(tr.bottom + 12));
-        }
-      } catch (_) {}
+    if (typeof knownTopBarBottom === 'number') {
+      if (knownTopBarBottom > 0) desiredTop = Math.max(68, Math.round(knownTopBarBottom + 12));
+    } else if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
+      if (lastTopDockLayout.top !== null && lastTopDockLayout.hidden === false) {
+        desiredTop = Math.max(68, Math.round(lastTopDockLayout.top + (dockTopMeasuredH || 34) + 12));
+      } else {
+        try {
+          const tr = dockTopEl.getBoundingClientRect();
+          if (tr.height > 0 && tr.bottom > 0) {
+            desiredTop = Math.max(68, Math.round(tr.bottom + 12));
+          }
+        } catch (_) {}
+      }
     }
     const vh = window.innerHeight || 720;
-    targetHost.style.top = `${Math.min(Math.max(68, vh - 120), desiredTop)}px`;
+    const clamped = Math.min(Math.max(68, vh - 120), desiredTop);
+    if (targetHost === toastHost && clamped === lastToastTopPx) return;
+    if (targetHost === toastHost) lastToastTopPx = clamped;
+    targetHost.style.top = `${clamped}px`;
   }
 
   function ensureToastHost() {
@@ -1281,6 +2205,8 @@
 
   let cornerHudEl = null;
   let cornerHudTimer = 0;
+  let cornerHudCurrentId = '';
+  let cornerHudPersistentState = null; // { id, text, opts }
 
   function ensureCornerHud() {
     if (cornerHudEl && cornerHudEl.isConnected) return cornerHudEl;
@@ -1295,28 +2221,21 @@
     return cornerHudEl;
   }
 
-  function hideCornerHud() {
-    clearTimeout(cornerHudTimer);
-    cornerHudTimer = 0;
-    if (cornerHudEl) {
-      cornerHudEl.classList.remove('is-visible', 'is-persistent');
-    }
-  }
-
-  function showCornerHud(text, durationMs = 1200, opts = {}) {
+  function renderCornerHudNow(text, opts = {}, persistent = false) {
     const el = ensureCornerHud();
     const textEl = el.querySelector('.dy-cc-corner-hud-text');
     if (textEl) textEl.textContent = String(text ?? '');
 
     const tone = opts.tone || 'default';
     el.dataset.tone = tone;
-    const persistent = !!opts.persistent || durationMs === 0;
     el.classList.toggle('is-persistent', persistent);
 
     // Anchor cleanly over active video top-center when available, else viewport top-center
     const targetVideo = opts.anchorVideo instanceof HTMLVideoElement ? opts.anchorVideo : getActiveVideo();
     let topBarBottom = 0;
-    if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
+    if (lastTopDockLayout.hidden === false && lastTopDockLayout.top !== null) {
+      topBarBottom = Math.round(lastTopDockLayout.top + (dockTopMeasuredH || 34) + 10);
+    } else if (dockTopEl && dockTopEl.isConnected && !dockTopEl.classList.contains('is-hidden')) {
       try {
         const tr = dockTopEl.getBoundingClientRect();
         if (tr.height > 0 && tr.bottom > 0) topBarBottom = Math.round(tr.bottom + 10);
@@ -1339,10 +2258,47 @@
     }
 
     el.classList.add('is-visible');
+  }
+
+  function hideCornerHud(id) {
+    if (id) {
+      if (cornerHudPersistentState && cornerHudPersistentState.id === id) {
+        cornerHudPersistentState = null;
+      }
+      if (cornerHudCurrentId !== id) {
+        return;
+      }
+    } else {
+      cornerHudPersistentState = null;
+    }
+    clearTimeout(cornerHudTimer);
+    cornerHudTimer = 0;
+    cornerHudCurrentId = '';
+    if (cornerHudEl) {
+      cornerHudEl.classList.remove('is-visible', 'is-persistent');
+    }
+  }
+
+  function showCornerHud(text, durationMs = 1200, opts = {}) {
+    const persistent = !!opts.persistent || durationMs === 0;
+    const id = typeof opts.id === 'string' ? opts.id : '';
+    if (persistent) {
+      cornerHudPersistentState = { id, text, opts };
+    }
+    cornerHudCurrentId = id;
+    renderCornerHudNow(text, opts, persistent);
+
     clearTimeout(cornerHudTimer);
     if (!persistent && durationMs > 0) {
       cornerHudTimer = setTimeout(() => {
-        hideCornerHud();
+        cornerHudTimer = 0;
+        if (cornerHudPersistentState) {
+          const p = cornerHudPersistentState;
+          cornerHudCurrentId = p.id;
+          renderCornerHudNow(p.text, p.opts, true);
+        } else {
+          hideCornerHud();
+        }
       }, durationMs);
     }
   }
@@ -1358,11 +2314,58 @@
   let dockBottomEl = null;
   let dockTopVisibleCount = 0;
   let dockBottomVisibleCount = 0;
+  let dockTopMeasuredW = 0;
+  let dockTopMeasuredH = 0;
+  let dockBottomMeasuredH = 0;
+  let dockResizeObserver = null;
   let dockRepoRaf = 0;
-  let dockCheckTimer = 0;
+  let dockMonitorStarted = false;
   let dockExpandTimer = 0;
   let dockTopUserHidden = false;
   let dockBottomUserHidden = false;
+
+  const lastTopDockLayout = {
+    hidden: null,
+    clearScreen: null,
+    maxWidth: -1,
+    left: null,
+    top: null,
+  };
+  const lastBottomDockLayout = {
+    hidden: null,
+    collapsed: null,
+    clearScreen: null,
+    bottom: -1,
+    right: -1,
+    maxWidth: -1,
+  };
+
+  function ensureDockResizeObserver() {
+    if (dockResizeObserver || typeof ResizeObserver !== 'function') return;
+    dockResizeObserver = new ResizeObserver((entries) => {
+      let changed = false;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const target = entry.target;
+        const box = entry.borderBoxSize?.[0];
+        const w = Math.round(box ? box.inlineSize : entry.contentRect.width);
+        const h = Math.round(box ? box.blockSize : entry.contentRect.height);
+        if (target === dockTopEl && w > 0) {
+          if (Math.abs(w - dockTopMeasuredW) > 1 || Math.abs(h - dockTopMeasuredH) > 1) {
+            dockTopMeasuredW = w;
+            dockTopMeasuredH = h;
+            changed = true;
+          }
+        } else if (target === dockBottomEl && h > 0) {
+          if (Math.abs(h - dockBottomMeasuredH) > 2) {
+            dockBottomMeasuredH = h;
+            changed = true;
+          }
+        }
+      }
+      if (changed) scheduleDockReposition();
+    });
+  }
 
   function normalizeDockZone(zone, fallback = 'bottom') {
     if (typeof zone === 'string' && VALID_DOCK_ZONES.has(zone)) return zone;
@@ -1439,17 +2442,39 @@
       el.addEventListener(ev, (e) => e.stopPropagation());
     }
 
+    if (isTop) {
+      dockTopMeasuredW = 0;
+      dockTopMeasuredH = 0;
+      lastTopDockLayout.hidden = true;
+      lastTopDockLayout.clearScreen = null;
+      lastTopDockLayout.maxWidth = -1;
+      lastTopDockLayout.left = null;
+      lastTopDockLayout.top = null;
+    } else {
+      dockBottomMeasuredH = 0;
+      lastBottomDockLayout.hidden = true;
+      lastBottomDockLayout.collapsed = null;
+      lastBottomDockLayout.clearScreen = null;
+      lastBottomDockLayout.bottom = -1;
+      lastBottomDockLayout.right = -1;
+      lastBottomDockLayout.maxWidth = -1;
+    }
+
     (document.body || document.documentElement).appendChild(el);
+    ensureDockResizeObserver();
+    if (dockResizeObserver) dockResizeObserver.observe(el);
     return el;
   }
 
   function ensureDocks() {
     let created = false;
     if (!dockTopEl || !dockTopEl.isConnected) {
+      if (dockTopEl && dockResizeObserver) dockResizeObserver.unobserve(dockTopEl);
       dockTopEl = createDockContainer('top');
       created = true;
     }
     if (!dockBottomEl || !dockBottomEl.isConnected) {
+      if (dockBottomEl && dockResizeObserver) dockResizeObserver.unobserve(dockBottomEl);
       dockBottomEl = createDockContainer('bottom');
       created = true;
     }
@@ -1532,7 +2557,9 @@
     btn.dataset.dockId = item.id;
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      item.onClick?.(e);
+      const live = dockItems.get(btn.dataset.dockId);
+      live?.onClick?.(e);
+      if (e.detail > 0) btn.blur();
     });
     syncDockButtonEl(btn, item);
     return btn;
@@ -1638,31 +2665,37 @@
     repositionDock();
   }
 
-  function isClearScreenActiveInScope(scopeEl) {
-    if (!scopeEl || !scopeEl.isConnected) return false;
+  // Clear Screen: NEVER trust aria-checked (hardcoded "true" on Douyin!)
+  function readClearScreenState(scopeEl) {
+    if (!scopeEl || !scopeEl.isConnected) return null;
     try {
       const swNodes = scopeEl.querySelectorAll(
         '.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting'
       );
-      for (let i = 0; i < swNodes.length; i++) {
-        const sw = swNodes[i];
-        if (
-          sw.classList.contains('xg-switch-checked') ||
-          sw.classList.contains('douyin-player-switch-checked') ||
-          !!sw.querySelector('.xg-switch-checked, .douyin-player-switch-checked')
-        ) {
-          return true;
+      if (swNodes.length > 0) {
+        for (let i = 0; i < swNodes.length; i++) {
+          const sw = swNodes[i];
+          if (
+            sw.classList.contains('xg-switch-checked') ||
+            sw.classList.contains('douyin-player-switch-checked') ||
+            !!sw.querySelector('.xg-switch-checked, .douyin-player-switch-checked')
+          ) {
+            return true;
+          }
         }
+        return false;
       }
       const hiddenArea = scopeEl.querySelector('.immersive-player-switch-on-hide-interaction-area');
       if (hiddenArea) {
         const cs = getComputedStyle(hiddenArea);
-        if (cs.display === 'none' || parseFloat(cs.opacity) < 0.05) {
-          return true;
-        }
+        return cs.display === 'none' || parseFloat(cs.opacity) < 0.05;
       }
     } catch (_) {}
-    return false;
+    return null;
+  }
+
+  function isClearScreenActiveInScope(scopeEl) {
+    return readClearScreenState(scopeEl) === true;
   }
 
   function findPlayerControlsRect(scopeEl, stageRect, vh) {
@@ -1745,34 +2778,33 @@
     }
   }
 
-  function repositionDock() {
+  // Strict Read-Then-Write + Diff-Guarded repositionDock (0 idle forced reflows & 0 redundant style writes)
+  function repositionDock(snapArg = null) {
     if ((!dockTopEl || !dockTopEl.isConnected) && (!dockBottomEl || !dockBottomEl.isConnected)) return;
 
+    // ===== PHASE 1: READ ONLY =====
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
+    const snap = snapArg || (busReady ? bus.getSnapshot({ maxAgeMs: 120 }) : null);
+    const ctx = snap ? snap.videoCtx : getActiveVideoContext();
+
     let videoRect = null;
     let stageRect = null;
     let scopeEl = null;
     let outerScopeEl = null;
     let isModal = false;
 
-    const ctx = getActiveVideoContext();
     if (ctx && ctx.rect && ctx.rect.width >= 180 && ctx.rect.height >= 140) {
       videoRect = ctx.rect;
       isModal = ctx.isModal;
       const playerHost =
+        ctx.playerRoot ||
         ctx.video.closest('.xgplayer, .douyin-player') ||
         ctx.video.closest('[data-e2e="feed-active-video"]') ||
         ctx.container;
-      scopeEl =
-        ctx.video.closest('[data-e2e="feed-active-video"]') ||
-        playerHost ||
-        ctx.video.parentElement;
-      outerScopeEl =
-        ctx.video.closest('[data-e2e="feed-item"]') ||
-        ctx.video.closest('[data-e2e="modal-video-container"]') ||
-        scopeEl;
-      if (playerHost && playerHost.isConnected) {
+      scopeEl = ctx.slideRoot || playerHost || ctx.video.parentElement;
+      outerScopeEl = ctx.outerRoot || scopeEl;
+      if (playerHost && playerHost.isConnected && playerHost !== ctx.video) {
         const pr = playerHost.getBoundingClientRect();
         if (pr.width >= 180 && pr.height >= 140 && pr.width >= videoRect.width - 4 && pr.width <= vw + 8) {
           stageRect = pr;
@@ -1781,10 +2813,10 @@
       if (!stageRect) stageRect = videoRect;
     } else {
       // Fallback for photo-album modals (type 77 with .hideXgVideo) so queue controls stay visible
-      const modalRoot = document.querySelector('[data-e2e="modal-video-container"]');
+      const modalRoot = snap ? snap.modalRoot : getModalRoot();
       if (modalRoot) {
         const anchorEl = modalRoot.querySelector('[data-e2e="feed-active-video"], #slidelist') || modalRoot;
-        const mr = anchorEl.getBoundingClientRect();
+        const mr = anchorEl === modalRoot && snap?.modalRect ? snap.modalRect : anchorEl.getBoundingClientRect();
         if (mr.width >= 180 && mr.height >= 140) {
           videoRect = mr;
           stageRect = mr;
@@ -1796,106 +2828,152 @@
     }
 
     if (!stageRect) {
-      dockTopEl?.classList.add('is-hidden');
-      dockBottomEl?.classList.add('is-hidden');
-      syncToastHostOffset();
+      if (dockTopEl && lastTopDockLayout.hidden !== true) {
+        lastTopDockLayout.hidden = true;
+        dockTopEl.classList.add('is-hidden');
+      }
+      if (dockBottomEl && lastBottomDockLayout.hidden !== true) {
+        lastBottomDockLayout.hidden = true;
+        dockBottomEl.classList.add('is-hidden');
+      }
+      syncToastHostOffset(toastHost, 0);
       return;
     }
 
-    const clearScreenActive =
-      isClearScreenActiveInScope(scopeEl) ||
-      (outerScopeEl && outerScopeEl !== scopeEl && isClearScreenActiveInScope(outerScopeEl));
+    const clearScreenActive = snap
+      ? snap.clearScreen
+      : isClearScreenActiveInScope(scopeEl) ||
+        (outerScopeEl && outerScopeEl !== scopeEl && isClearScreenActiveInScope(outerScopeEl));
 
-    // 1. Top Bar (#dy-cc-dock-top): Friend interaction & queue bar (auto-hides when empty or disabled)
-    if (dockTopEl && dockTopEl.isConnected) {
-      const showTop = !dockTopUserHidden && !!currentPrefs.showTopBar && dockTopVisibleCount > 0;
-      if (!showTop) {
-        dockTopEl.classList.add('is-hidden');
-      } else {
-        dockTopEl.classList.toggle('is-clear-screen', clearScreenActive);
-        dockTopEl.classList.remove('is-hidden');
-        dockTopEl.style.right = 'auto';
-        dockTopEl.style.bottom = 'auto';
-        dockTopEl.style.maxWidth = `${Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)))}px`;
-        const dockW = dockTopEl.offsetWidth || 160;
-        const cx = stageRect.left + stageRect.width * 0.5;
-        const left = Math.max(12, Math.min(vw - dockW - 12, cx - dockW * 0.5));
-        const top = Math.max(isModal ? 14 : 66, Math.min(vh - 54, stageRect.top + 12));
-        dockTopEl.style.left = `${Math.round(left)}px`;
-        dockTopEl.style.top = `${Math.round(top)}px`;
-      }
+    // Pre-compute Top Bar geometry (using ResizeObserver-cached width, read before any writes)
+    const showTop = !!(dockTopEl && dockTopEl.isConnected && !dockTopUserHidden && currentPrefs.showTopBar && dockTopVisibleCount > 0);
+    let topMaxW = 0;
+    let topLeft = 0;
+    let topTop = 0;
+    let topBottomForToast = 0;
+    if (showTop) {
+      topMaxW = Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)));
+      const dockW = dockTopMeasuredW || (dockTopEl.classList.contains('is-hidden') ? 160 : dockTopEl.offsetWidth) || 160;
+      const cx = stageRect.left + stageRect.width * 0.5;
+      topLeft = Math.round(Math.max(12, Math.min(vw - dockW - 12, cx - dockW * 0.5)));
+      topTop = Math.round(Math.max(isModal ? 14 : 66, Math.min(vh - 54, stageRect.top + 12)));
+      topBottomForToast = topTop + (dockTopMeasuredH || 34);
     }
 
-    // 2. Bottom-Right Pills (#dy-cc-dock-bottom): Collision-aware floating glassmorphic pills
-    if (dockBottomEl && dockBottomEl.isConnected) {
-      const showBottom = !dockBottomUserHidden && !!currentPrefs.showBottomPills && dockBottomVisibleCount > 0;
-      if (!showBottom) {
-        dockBottomEl.classList.add('is-hidden');
+    // Pre-compute Bottom-Right Pills geometry (all DOM reads done before any style writes)
+    const showBottom = !!(dockBottomEl && dockBottomEl.isConnected && !dockBottomUserHidden && currentPrefs.showBottomPills && dockBottomVisibleCount > 0);
+    let cssBottom = 0;
+    let cssRight = 0;
+    let bottomMaxW = 0;
+    if (showBottom) {
+      const controlsRect =
+        findPlayerControlsRect(scopeEl, stageRect, vh) ||
+        (outerScopeEl && outerScopeEl !== scopeEl ? findPlayerControlsRect(outerScopeEl, stageRect, vh) : null);
+      const rawBottomY = controlsRect ? controlsRect.top - 10 : stageRect.bottom - 58;
+      const minBottomY = Math.max(52, stageRect.top + 44);
+      const bottomAnchorY = Math.max(minBottomY, Math.min(vh - 14, rawBottomY));
+      const visLeft = Math.max(8, stageRect.left);
+      cssBottom = Math.max(12, Math.round(vh - bottomAnchorY));
+
+      const bandHeight = Math.max(44, (dockBottomMeasuredH || 28) + 14);
+      let rightEdge = Math.min(vw - 14, stageRect.right - 16);
+      const actionColLeft = Math.min(
+        findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight),
+        outerScopeEl && outerScopeEl !== scopeEl
+          ? findRightActionColumnLeft(outerScopeEl, stageRect, bottomAnchorY, bandHeight)
+          : Infinity
+      );
+      if (actionColLeft < Infinity) {
+        rightEdge = Math.min(rightEdge, actionColLeft - 12);
+      }
+      rightEdge = Math.max(visLeft + 120, rightEdge);
+
+      let maxWidth = Math.max(140, Math.min(stageRect.width - 32, rightEdge - stageRect.left - 16));
+      const captionRight =
+        findLeftCaptionRight(scopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight) ||
+        (outerScopeEl && outerScopeEl !== scopeEl
+          ? findLeftCaptionRight(outerScopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight)
+          : 0);
+      if (captionRight > 0) {
+        maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - captionRight - 14));
+      }
+      maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - 10, vw - 24));
+
+      cssRight = Math.max(10, Math.round(vw - rightEdge));
+      bottomMaxW = Math.round(maxWidth);
+    }
+
+    // ===== PHASE 2: WRITE ONLY (DIFF-GUARDED) =====
+    if (dockTopEl && dockTopEl.isConnected) {
+      if (!showTop) {
+        if (lastTopDockLayout.hidden !== true) {
+          lastTopDockLayout.hidden = true;
+          dockTopEl.classList.add('is-hidden');
+        }
       } else {
-        dockBottomEl.classList.toggle('is-collapsed', !!currentPrefs.dockCollapsed);
-        dockBottomEl.classList.toggle('is-clear-screen', clearScreenActive);
-        dockBottomEl.classList.remove('is-hidden');
-
-        const controlsRect =
-          findPlayerControlsRect(scopeEl, stageRect, vh) ||
-          (outerScopeEl && outerScopeEl !== scopeEl ? findPlayerControlsRect(outerScopeEl, stageRect, vh) : null);
-        const rawBottomY = controlsRect ? controlsRect.top - 10 : stageRect.bottom - 58;
-        const minBottomY = Math.max(52, stageRect.top + 44);
-        const bottomAnchorY = Math.max(minBottomY, Math.min(vh - 14, rawBottomY));
-        const visLeft = Math.max(8, stageRect.left);
-        const cssBottom = Math.max(12, Math.round(vh - bottomAnchorY));
-
-        dockBottomEl.style.left = 'auto';
-        dockBottomEl.style.top = 'auto';
-        dockBottomEl.style.bottom = `${cssBottom}px`;
-
-        const applyBottomPass = (bandHeight) => {
-          let rightEdge = Math.min(vw - 14, stageRect.right - 16);
-          const actionColLeft = Math.min(
-            findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight),
-            outerScopeEl && outerScopeEl !== scopeEl
-              ? findRightActionColumnLeft(outerScopeEl, stageRect, bottomAnchorY, bandHeight)
-              : Infinity
-          );
-          if (actionColLeft < Infinity) {
-            rightEdge = Math.min(rightEdge, actionColLeft - 12);
-          }
-          rightEdge = Math.max(visLeft + 120, rightEdge);
-
-          let maxWidth = Math.max(140, Math.min(stageRect.width - 32, rightEdge - stageRect.left - 16));
-          const captionRight =
-            findLeftCaptionRight(scopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight) ||
-            (outerScopeEl && outerScopeEl !== scopeEl
-              ? findLeftCaptionRight(outerScopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight)
-              : 0);
-          if (captionRight > 0) {
-            maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - captionRight - 14));
-          }
-          maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - 10, vw - 24));
-
-          const cssRight = Math.max(10, Math.round(vw - rightEdge));
-          const roundedMaxW = Math.round(maxWidth);
-          dockBottomEl.style.right = `${cssRight}px`;
-          dockBottomEl.style.maxWidth = `${roundedMaxW}px`;
-          return { cssRight, roundedMaxW };
-        };
-
-        let bandHeight = 44;
-        let prevLayout = applyBottomPass(bandHeight);
-        for (let pass = 0; pass < 2; pass++) {
-          const measuredBand = Math.max(44, (dockBottomEl.offsetHeight || 28) + 14);
-          if (measuredBand <= bandHeight) break;
-          bandHeight = measuredBand;
-          const nextLayout = applyBottomPass(bandHeight);
-          if (nextLayout.cssRight === prevLayout.cssRight && nextLayout.roundedMaxW === prevLayout.roundedMaxW) {
-            break;
-          }
-          prevLayout = nextLayout;
+        if (lastTopDockLayout.clearScreen !== clearScreenActive) {
+          lastTopDockLayout.clearScreen = clearScreenActive;
+          dockTopEl.classList.toggle('is-clear-screen', clearScreenActive);
+        }
+        if (lastTopDockLayout.hidden !== false) {
+          lastTopDockLayout.hidden = false;
+          dockTopEl.classList.remove('is-hidden');
+          dockTopEl.style.right = 'auto';
+          dockTopEl.style.bottom = 'auto';
+        }
+        if (lastTopDockLayout.maxWidth !== topMaxW) {
+          lastTopDockLayout.maxWidth = topMaxW;
+          dockTopEl.style.maxWidth = `${topMaxW}px`;
+        }
+        if (lastTopDockLayout.left !== topLeft) {
+          lastTopDockLayout.left = topLeft;
+          dockTopEl.style.left = `${topLeft}px`;
+        }
+        if (lastTopDockLayout.top !== topTop) {
+          lastTopDockLayout.top = topTop;
+          dockTopEl.style.top = `${topTop}px`;
         }
       }
     }
 
-    syncToastHostOffset();
+    if (dockBottomEl && dockBottomEl.isConnected) {
+      if (!showBottom) {
+        if (lastBottomDockLayout.hidden !== true) {
+          lastBottomDockLayout.hidden = true;
+          dockBottomEl.classList.add('is-hidden');
+        }
+      } else {
+        const collapsed = !!currentPrefs.dockCollapsed;
+        if (lastBottomDockLayout.collapsed !== collapsed) {
+          lastBottomDockLayout.collapsed = collapsed;
+          dockBottomEl.classList.toggle('is-collapsed', collapsed);
+        }
+        if (lastBottomDockLayout.clearScreen !== clearScreenActive) {
+          lastBottomDockLayout.clearScreen = clearScreenActive;
+          dockBottomEl.classList.toggle('is-clear-screen', clearScreenActive);
+        }
+        if (lastBottomDockLayout.hidden !== false) {
+          lastBottomDockLayout.hidden = false;
+          dockBottomEl.classList.remove('is-hidden');
+          dockBottomEl.style.left = 'auto';
+          dockBottomEl.style.top = 'auto';
+        }
+        if (lastBottomDockLayout.bottom !== cssBottom) {
+          lastBottomDockLayout.bottom = cssBottom;
+          dockBottomEl.style.bottom = `${cssBottom}px`;
+        }
+        if (lastBottomDockLayout.right !== cssRight) {
+          lastBottomDockLayout.right = cssRight;
+          dockBottomEl.style.right = `${cssRight}px`;
+        }
+        if (lastBottomDockLayout.maxWidth !== bottomMaxW) {
+          lastBottomDockLayout.maxWidth = bottomMaxW;
+          dockBottomEl.style.maxWidth = `${bottomMaxW}px`;
+        }
+      }
+    }
+
+    syncToastHostOffset(toastHost, topBottomForToast);
   }
 
   function scheduleDockReposition() {
@@ -2001,35 +3079,55 @@
   };
 
   function startDockMonitor() {
-    if (dockCheckTimer) return;
+    if (dockMonitorStarted) return;
+    dockMonitorStarted = true;
+    startBus();
     ensureDocks();
     repositionDock();
-    scanCleanUiTargets();
-    window.addEventListener('resize', scheduleDockReposition, { passive: true });
-    document.addEventListener('fullscreenchange', scheduleDockReposition, { passive: true });
-    document.addEventListener('play', () => {
+    scanCleanUiTargets({ force: true });
+
+    window.addEventListener('resize', () => {
+      bus.invalidate('resize');
       scheduleDockReposition();
-      scheduleCleanUiScan();
-    }, true);
+    }, { passive: true });
+    document.addEventListener('fullscreenchange', () => {
+      bus.invalidate('fullscreenchange');
+      scheduleDockReposition();
+    }, { passive: true });
     document.addEventListener('click', (e) => {
       if (
         e.target instanceof Element &&
         e.target.closest('.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting')
       ) {
-        setTimeout(scheduleDockReposition, 80);
+        setTimeout(() => {
+          bus.invalidate('clear-screen-click');
+          scheduleDockReposition();
+        }, 80);
       }
     }, true);
     window.addEventListener('keyup', (e) => {
       if ((e.key === 'j' || e.key === 'J') && !isTypingElement()) {
-        setTimeout(scheduleDockReposition, 100);
+        setTimeout(() => {
+          bus.invalidate('clear-screen-key');
+          scheduleDockReposition();
+        }, 100);
       }
     }, true);
-    dockCheckTimer = setInterval(() => {
-      if (!document.hidden) {
-        repositionDock();
-        scanCleanUiTargets();
-      }
-    }, 1200);
+
+    // Driven by shared v2.bus (0 extra timers, 0 work when document.hidden!)
+    bus.onActiveVideoChange((snap) => {
+      repositionDock(snap);
+      if (currentPrefs.cleanShopPromo) scheduleCleanUiScan(false);
+    });
+    bus.onModalChange((snap) => {
+      repositionDock(snap);
+    });
+    bus.onDomMutation(() => {
+      if (isAnyCleanUiEnabled(currentPrefs)) scheduleCleanUiScan(false);
+    }, MUT_CLEAN_UI);
+    bus.onTick((snap) => {
+      repositionDock(snap);
+    });
   }
 
   // =========================================================
@@ -2594,7 +3692,7 @@
     title.textContent = '抖音聊天伴侣';
     const ver = document.createElement('span');
     ver.className = 'dy-cc-ver-pill';
-    ver.textContent = 'v2.1';
+    ver.textContent = 'v2.2';
     titleRow.append(dot, title, ver);
     const sub = document.createElement('div');
     sub.className = 'dy-cc-drawer-sub';
@@ -2729,16 +3827,20 @@
   }
 
   // =========================================================
-  // Export Shared v2.0 Namespace
+  // Export Shared v2.2 Namespace
   // =========================================================
 
   const v2 = {
-    version: '2.1.1',
+    version: '2.2.0',
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,
+    AWEME_ID_RE,
+    VIDEO_CLASS_ID_RE,
+    CLARITY_ID_RE,
 
     // Preferences
     getPrefs,
+    getPrefsReadonly,
     getPref,
     setPref,
     updatePrefs,
@@ -2754,7 +3856,21 @@
     togglePinFriend,
     removePinnedFriend,
 
-    // Video & DOM helpers
+    // Shared Runtime Bus (v2.2)
+    bus,
+
+    // Video, Fiber & DOM helpers
+    getReactFiber,
+    findFiberItem,
+    isValidAwemeId,
+    isElementVisible,
+    isIgnoredVideo: isHiddenVideoTrap,
+    isInsideModal,
+    getModalRoot,
+    isCommentDrawerOpen,
+    isClearScreenActive: isClearScreenActiveInScope,
+    readClearScreenState,
+    extractAwemeIdFromScope,
     getActiveVideo,
     getActiveVideoContext,
     getVideoDuration,

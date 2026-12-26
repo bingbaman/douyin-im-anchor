@@ -9,10 +9,6 @@
   // Constants & State
   // =========================================================
 
-  const AWEME_ID_RE = /^\d{15,22}$/;
-  const VIDEO_CLASS_ID_RE = /\bvideo_(\d{15,22})\b/;
-  const CLARITY_ID_RE = /playclarity-setting-unique-(\d{15,22})-/;
-
   const QUALITY_RANK = {
     '4k': 2160,
     '1080p': 1080,
@@ -26,12 +22,12 @@
   const MICRO_SCRUB_SEC = 5;
   const VOLUME_STEP = 0.05;
   const SPEED_CYCLE_STEPS = [1.0, 1.25, 1.5, 2.0];
-
-  let cachedFiberKey = '';
+  const HOLD_HUD_ID = 'hold-speed';
 
   // Feature 4 & Quick-Speed Dock state
   let captureDockRegistered = false;
   let lastCaptureDockHidden = null;
+  let isCapturingFrame = false;
   let speedDockRegistered = false;
   const lastSpeedDockState = {
     hidden: null,
@@ -42,7 +38,6 @@
 
   // Feature 8 state
   let lastAppliedSlideSig = '';
-  let lastSlideChangeAt = 0;
   let isApplyingSpeed = false;
   let lastProgrammaticSpeedAt = 0;
   let isApplyingClearScreen = false;
@@ -62,8 +57,9 @@
   let bgKeepUntil = 0;
   let bgKeepAttempts = 0;
   let bgKeepTimers = [];
+  let bgPlayMediaUnsubs = [];
 
-  // Feature 9: Hold-speed state
+  // Feature 9: Hold-speed & dynamic listener state
   const holdState = {
     active: false,
     trigger: '', // 'mouse' | 'key' | 'api'
@@ -76,150 +72,23 @@
   let mouseDownPos = null;
   let mouseHoldVideo = null;
   let suppressContextMenuUntil = 0;
+  let holdMoveListenerAttached = false;
+  let wheelListenerAttached = false;
 
   let keyHoldTimer = 0;
   let keyHoldCode = '';
   let keyHoldVideo = null;
+  let keyHoldWasArrowRight = false;
 
-  // Observers
+  // Shared sync scheduler
   let syncTimer = 0;
-  let heartbeatTimer = 0;
-  let domObserver = null;
 
   // =========================================================
-  // React Fiber, Active Video & True Duration Helpers
+  // Shared v2 Context & Formatting Wrappers
   // =========================================================
 
-  function getReactFiber(el) {
-    if (!el) return null;
-    if (typeof API.getReactFiber === 'function') {
-      try {
-        const res = API.getReactFiber(el);
-        if (res) return res;
-      } catch (_) {}
-    }
-    try {
-      if (cachedFiberKey && cachedFiberKey in el) return el[cachedFiberKey];
-      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-      if (key) {
-        cachedFiberKey = key;
-        return el[key];
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  function isValidAwemeId(val) {
-    if (val === null || val === undefined) return false;
-    return AWEME_ID_RE.test(String(val).trim());
-  }
-
-  function isIgnoredVideo(video) {
-    if (!video || !video.isConnected) return true;
-    if (video.closest('.__pre_create_player__, .LivePlayer_PreCreatePlayer, .hideXgVideo')) return true;
-    if (video.closest('.dy-im-float-win, .dy-cc-settings-drawer')) return true;
-    return false;
-  }
-
-  function isVisibleVideo(video, minSize = 100) {
-    if (isIgnoredVideo(video)) return false;
-    try {
-      const r = video.getBoundingClientRect();
-      if (r.width < minSize || r.height < minSize) return false;
-      const vw = window.innerWidth || 1280;
-      const vh = window.innerHeight || 720;
-      if (r.bottom <= 40 || r.top >= vh - 40 || r.right <= 20 || r.left >= vw - 20) return false;
-      const cs = getComputedStyle(video);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function findFiberItemFromNode(node) {
-    if (!node) return null;
-    const candidates = [];
-    let domCur = node;
-    for (let d = 0; d < 10 && domCur && domCur !== document.body; d++, domCur = domCur.parentElement) {
-      const f = getReactFiber(domCur);
-      if (f) {
-        candidates.push(f);
-        break;
-      }
-    }
-    if (typeof node.closest === 'function') {
-      const slideHost = node.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]');
-      if (slideHost) {
-        const sf = getReactFiber(slideHost);
-        if (sf && !candidates.includes(sf)) candidates.push(sf);
-      }
-    }
-
-    for (let c = 0; c < candidates.length; c++) {
-      let f = candidates[c];
-      for (let step = 0; step < 24 && f; step++, f = f.return) {
-        const p = f.memoizedProps;
-        if (!p || typeof p !== 'object') continue;
-        const cand = p.item || p.slideData || p.awemeInfo || p.awemeDetail || p.data;
-        if (
-          cand &&
-          typeof cand === 'object' &&
-          ('awemeId' in cand || 'aweme_id' in cand || 'video' in cand)
-        ) {
-          return cand;
-        }
-      }
-    }
-    return null;
-  }
-
-  function extractAwemeIdForVideo(video, isModal, slideRoot) {
-    // 1. URL modal_id first when inside IM video modal
-    if (isModal) {
-      const fromUrl = v2.extractAwemeIdFromUrl(window.location.href);
-      if (isValidAwemeId(fromUrl)) return fromUrl;
-    }
-
-    // 2. Active slide DOM attributes & classes
-    const scope = slideRoot || video?.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"], [data-e2e="modal-video-container"]');
-    if (scope && scope.isConnected) {
-      const vidHolder = scope.matches?.('[data-e2e-vid]')
-        ? scope
-        : scope.querySelector('[data-e2e="feed-active-video"][data-e2e-vid], [data-e2e-vid]');
-      if (vidHolder) {
-        const val = vidHolder.getAttribute('data-e2e-vid');
-        if (isValidAwemeId(val)) return val.trim();
-      }
-      const infoHolder = scope.querySelector('[data-e2e="video-info"][data-e2e-aweme-id], [data-aweme-id]');
-      if (infoHolder) {
-        const val = infoHolder.getAttribute('data-e2e-aweme-id') || infoHolder.getAttribute('data-aweme-id');
-        if (isValidAwemeId(val)) return val.trim();
-      }
-      const clsNode = scope.matches?.('[class*="video_"]')
-        ? scope
-        : scope.querySelector('#sliderVideo, .basePlayerContainer, [class*="video_"]');
-      if (clsNode && typeof clsNode.className === 'string') {
-        const m = clsNode.className.match(VIDEO_CLASS_ID_RE);
-        if (m && isValidAwemeId(m[1])) return m[1];
-      }
-      const clarityNode = scope.querySelector('[class*="playclarity-setting-unique-"]');
-      if (clarityNode && typeof clarityNode.className === 'string') {
-        const m = clarityNode.className.match(CLARITY_ID_RE);
-        if (m && isValidAwemeId(m[1])) return m[1];
-      }
-    }
-
-    // 3. React fiber walk
-    const fiberItem = findFiberItemFromNode(video || scope);
-    if (fiberItem) {
-      const id = fiberItem.awemeId || fiberItem.aweme_id || fiberItem.itemId || fiberItem.item_id;
-      if (isValidAwemeId(id)) return String(id).trim();
-    }
-
-    // 4. Shared v2 extractor / URL fallback
-    const fallback = v2.extractAwemeId(video);
-    return isValidAwemeId(fallback) ? fallback : null;
+  function getPrefsFast() {
+    return typeof v2.getPrefsReadonly === 'function' ? v2.getPrefsReadonly() : v2.getPrefs();
   }
 
   function buildVideoContext(video, isModal) {
@@ -236,7 +105,11 @@
     const playerRoot =
       video.closest('.xgplayer, .douyin-player, [data-e2e="feed-active-video"]') ||
       slideRoot;
-    const awemeId = extractAwemeIdForVideo(video, isModal, slideRoot);
+    const awemeId =
+      (isModal ? v2.extractAwemeIdFromUrl(window.location.href) : null) ||
+      v2.extractAwemeIdFromScope(slideRoot) ||
+      v2.extractAwemeId(video);
+    const cleanId = v2.isValidAwemeId(awemeId) ? String(awemeId).trim() : null;
     return {
       video,
       rect,
@@ -244,56 +117,23 @@
       slideRoot,
       outerRoot,
       playerRoot,
-      awemeId,
-      sig: `${isModal ? 'm:' : 'f:'}${awemeId || video.currentSrc || video.src || 'anon'}`,
+      awemeId: cleanId,
+      sig: `${isModal ? 'm:' : 'f:'}${cleanId || video.currentSrc || video.src || 'anon'}`,
     };
   }
 
   function getActiveVideoContext() {
-    // 1. IM Video Modal FIRST (background feed video stays mounted behind modal!)
-    const modal = document.querySelector('[data-e2e="modal-video-container"], .modalPlayer');
-    if (modal && modal.isConnected) {
-      const mr = modal.getBoundingClientRect();
-      let modalVisible = mr.width > 50 && mr.height > 50;
-      if (modalVisible) {
-        try {
-          const cs = getComputedStyle(modal);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.02) {
-            modalVisible = false;
-          }
-        } catch (_) {}
+    if (v2.bus?.getSnapshot) {
+      const snap = v2.bus.getSnapshot({ maxAgeMs: 120 });
+      if (snap.videoCtx && snap.videoCtx.video?.isConnected) {
+        return snap.videoCtx;
       }
-      if (modalVisible) {
-        const modalVids = modal.querySelectorAll('[data-e2e="feed-active-video"] video, video');
-        for (let i = 0; i < modalVids.length; i++) {
-          if (isVisibleVideo(modalVids[i], 100)) {
-            return buildVideoContext(modalVids[i], true);
-          }
-        }
-        // Visibly open modal without a visible <video> (e.g. type: 77 photo album .hideXgVideo):
-        // return null so we never leak the hidden background recommend feed video.
-        return null;
-      }
+      return null;
     }
-
-    // 2. Main feed active slide video
-    const feedVids = document.querySelectorAll('[data-e2e="feed-active-video"] video');
-    for (let i = 0; i < feedVids.length; i++) {
-      const v = feedVids[i];
-      if (v.closest('[data-e2e="modal-video-container"], .modalPlayer')) continue;
-      if (isVisibleVideo(v, 100)) {
-        return buildVideoContext(v, false);
-      }
-    }
-
-    // 3. Fallback (/jingxuan, /video/:id, etc.)
     const v2Ctx = v2.getActiveVideoContext();
-    if (v2Ctx && v2Ctx.video && !isIgnoredVideo(v2Ctx.video) && isVisibleVideo(v2Ctx.video, 100)) {
-      const isModal =
-        v2Ctx.isModal || !!v2Ctx.video.closest('[data-e2e="modal-video-container"], .modalPlayer');
-      return buildVideoContext(v2Ctx.video, isModal);
+    if (v2Ctx && v2Ctx.video && !v2.isIgnoredVideo(v2Ctx.video)) {
+      return v2Ctx.sig ? v2Ctx : buildVideoContext(v2Ctx.video, !!v2Ctx.isModal);
     }
-
     return null;
   }
 
@@ -303,33 +143,7 @@
 
   function getTrueDuration(video = null) {
     const v = video instanceof HTMLVideoElement ? video : getActiveVideo();
-    if (!v) return 0;
-
-    if (Number.isFinite(v.duration) && v.duration > 0) {
-      return v.duration;
-    }
-
-    try {
-      const p = window.player;
-      if (p && (!p.video || p.video === v)) {
-        if (Number.isFinite(p.duration) && p.duration > 0) return p.duration;
-      }
-    } catch (_) {}
-
-    const fiberItem = findFiberItemFromNode(v);
-    const fiberDurMs = fiberItem?.video?.duration;
-    if (Number.isFinite(fiberDurMs) && fiberDurMs > 0) {
-      return fiberDurMs / 1000;
-    }
-
-    try {
-      if (v.seekable && v.seekable.length > 0) {
-        const end = v.seekable.end(v.seekable.length - 1);
-        if (Number.isFinite(end) && end > 0) return end;
-      }
-    } catch (_) {}
-
-    return 0;
+    return v ? v2.getVideoDuration(v) : 0;
   }
 
   function formatTime(sec, withFraction = false) {
@@ -350,9 +164,8 @@
   function isMatchingWindowPlayer(video) {
     try {
       const p = window.player;
-      if (!p) return false;
-      if (!p.video) return true;
-      return p.video === video;
+      if (!p || !video) return false;
+      return p.video === video || p.media === video;
     } catch (_) {
       return false;
     }
@@ -409,9 +222,14 @@
   function watchToastRemovalAndRevoke(toastEl, objectUrl) {
     if (!objectUrl) return;
     let revoked = false;
+    let obs = null;
     const revoke = () => {
       if (revoked) return;
       revoked = true;
+      if (obs) {
+        obs.disconnect();
+        obs = null;
+      }
       window.removeEventListener('beforeunload', revoke);
       try {
         URL.revokeObjectURL(objectUrl);
@@ -424,150 +242,117 @@
       return;
     }
 
-    const obs = new MutationObserver(() => {
-      if (!toastEl.isConnected) {
-        obs.disconnect();
-        revoke();
-      }
+    obs = new MutationObserver(() => {
+      if (!toastEl.isConnected) revoke();
     });
     obs.observe(parent, { childList: true });
     window.addEventListener('beforeunload', revoke, { once: true });
   }
 
   async function captureFrame(targetVideo = null) {
-    const ctx =
-      targetVideo instanceof HTMLVideoElement
-        ? buildVideoContext(
-            targetVideo,
-            !!targetVideo.closest('[data-e2e="modal-video-container"], .modalPlayer')
-          )
-        : getActiveVideoContext();
-    const video = ctx?.video;
-
-    if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
-      v2.showHudToast('当前视频画面尚未就绪，请等待加载后再截帧', {
-        id: 'dy-cc-frame-capture',
-        tone: 'warn',
-        duration: 2400,
-      });
-      return { ok: false, error: 'video_not_ready' };
-    }
-
-    const width = video.videoWidth;
-    const height = video.videoHeight;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-
-    let blob = null;
+    if (isCapturingFrame) return { ok: false, error: 'capture_in_flight' };
+    isCapturingFrame = true;
     try {
-      const c2d = canvas.getContext('2d');
-      if (!c2d) throw new Error('2d context unavailable');
-      c2d.drawImage(video, 0, 0, width, height);
-      blob = await canvasToPngBlob(canvas);
-    } catch (err) {
-      const isSecurity = err && (err.name === 'SecurityError' || /tainted|cross-origin/i.test(String(err.message || '')));
-      v2.showHudToast(
-        isSecurity ? '当前视频受跨域限制，浏览器禁止导出画面' : '截帧失败，请稍后重试',
-        {
+      const ctx =
+        targetVideo instanceof HTMLVideoElement
+          ? buildVideoContext(targetVideo, v2.isInsideModal(targetVideo))
+          : getActiveVideoContext();
+      const video = ctx?.video;
+
+      if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        v2.showHudToast('当前视频画面尚未就绪，请等待加载后再截帧', {
           id: 'dy-cc-frame-capture',
           tone: 'warn',
-          duration: 3200,
-        }
-      );
-      return { ok: false, error: isSecurity ? 'cors_tainted' : String(err?.message || err) };
-    }
-
-    const awemePart = ctx.awemeId || 'video';
-    const timeSafe = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-    const mmss = `${String(Math.floor(timeSafe / 60)).padStart(2, '0')}${String(Math.floor(timeSafe % 60)).padStart(2, '0')}`;
-    const filename = `douyin-frame-${awemePart}-${mmss}.png`;
-
-    const copyRes = await copyPngBlobToClipboard(blob);
-    let title = '已复制高清原帧，可直接 Ctrl+V 贴进聊天';
-    let tone = 'success';
-
-    if (!copyRes.ok) {
-      downloadBlob(blob, filename);
-      title = '剪贴板写入受限，已自动保存高清原图';
-      tone = 'warn';
-    }
-
-    const previewUrl = URL.createObjectURL(blob);
-    const toastHandle = v2.showHudToast(title, {
-      id: 'dy-cc-frame-capture',
-      tone,
-      duration: 5400,
-      thumbnail: previewUrl,
-      subtext: `${width}×${height} · ${formatTime(timeSafe, true)}`,
-      actions: [
-        {
-          label: '保存原图',
-          keepOpen: true,
-          onClick: () => {
-            downloadBlob(blob, filename);
-            v2.showCornerHud(`已保存 ${filename}`, 1500, { anchorVideo: video });
-          },
-        },
-        {
-          label: '再复制',
-          primary: true,
-          keepOpen: true,
-          onClick: async () => {
-            const again = await copyPngBlobToClipboard(blob);
-            v2.showCornerHud(
-              again.ok ? '已重新复制到剪贴板' : '复制失败，请点击「保存原图」',
-              1600,
-              { anchorVideo: video, tone: again.ok ? 'default' : 'accent' }
-            );
-          },
-        },
-      ],
-    });
-
-    watchToastRemovalAndRevoke(toastHandle?.el, previewUrl);
-
-    return {
-      ok: true,
-      width,
-      height,
-      copied: copyRes.ok,
-      filename,
-      blob,
-    };
-  }
-
-  function buildFallbackIconSvg(paths, size = 13) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', String(size));
-    svg.setAttribute('height', String(size));
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    for (let i = 0; i < paths.length; i++) {
-      const p = document.createElementNS(ns, 'path');
-      p.setAttribute('d', paths[i]);
-      p.setAttribute('stroke', 'currentColor');
-      p.setAttribute('stroke-width', '1.45');
-      p.setAttribute('stroke-linecap', 'round');
-      p.setAttribute('stroke-linejoin', 'round');
-      svg.appendChild(p);
-    }
-    return svg;
-  }
-
-  function resolveDockIcon(name, fallbackPaths) {
-    try {
-      if (typeof v2.createIcon === 'function') {
-        const probe = v2.createIcon(name, 13);
-        const unknownProbe = v2.createIcon('__dy_unknown_icon_probe__', 13);
-        if (probe && unknownProbe && probe.innerHTML !== unknownProbe.innerHTML) {
-          return name;
-        }
+          duration: 2400,
+        });
+        return { ok: false, error: 'video_not_ready' };
       }
-    } catch (_) {}
-    return buildFallbackIconSvg(fallbackPaths, 13);
+
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+
+      let blob = null;
+      try {
+        const c2d = canvas.getContext('2d');
+        if (!c2d) throw new Error('2d context unavailable');
+        c2d.drawImage(video, 0, 0, width, height);
+        blob = await canvasToPngBlob(canvas);
+      } catch (err) {
+        const isSecurity = err && (err.name === 'SecurityError' || /tainted|cross-origin/i.test(String(err.message || '')));
+        v2.showHudToast(
+          isSecurity ? '当前视频受跨域限制，浏览器禁止导出画面' : '截帧失败，请稍后重试',
+          {
+            id: 'dy-cc-frame-capture',
+            tone: 'warn',
+            duration: 3200,
+          }
+        );
+        return { ok: false, error: isSecurity ? 'cors_tainted' : String(err?.message || err) };
+      }
+
+      const awemePart = ctx.awemeId || 'video';
+      const timeSafe = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const mmss = `${String(Math.floor(timeSafe / 60)).padStart(2, '0')}${String(Math.floor(timeSafe % 60)).padStart(2, '0')}`;
+      const filename = `douyin-frame-${awemePart}-${mmss}.png`;
+
+      const copyRes = await copyPngBlobToClipboard(blob);
+      let title = '已复制高清原帧，可直接 Ctrl+V 贴进聊天';
+      let tone = 'success';
+
+      if (!copyRes.ok) {
+        downloadBlob(blob, filename);
+        title = '剪贴板写入受限，已自动保存高清原图';
+        tone = 'warn';
+      }
+
+      const previewUrl = URL.createObjectURL(blob);
+      const toastHandle = v2.showHudToast(title, {
+        id: 'dy-cc-frame-capture',
+        tone,
+        duration: 5400,
+        thumbnail: previewUrl,
+        subtext: `${width}×${height} · ${formatTime(timeSafe, true)}`,
+        actions: [
+          {
+            label: '保存原图',
+            keepOpen: true,
+            onClick: () => {
+              downloadBlob(blob, filename);
+              v2.showCornerHud(`已保存 ${filename}`, 1500, { anchorVideo: video });
+            },
+          },
+          {
+            label: '再复制',
+            primary: true,
+            keepOpen: true,
+            onClick: async () => {
+              const again = await copyPngBlobToClipboard(blob);
+              v2.showCornerHud(
+                again.ok ? '已重新复制到剪贴板' : '复制失败，请点击「保存原图」',
+                1600,
+                { anchorVideo: video, tone: again.ok ? 'default' : 'accent' }
+              );
+            },
+          },
+        ],
+      });
+
+      watchToastRemovalAndRevoke(toastHandle?.el, previewUrl);
+
+      return {
+        ok: true,
+        width,
+        height,
+        copied: copyRes.ok,
+        filename,
+        blob,
+      };
+    } finally {
+      isCapturingFrame = false;
+    }
   }
 
   function getCurrentDisplayRate(ctx = null) {
@@ -619,15 +404,18 @@
       mouseHoldTimer = 0;
       mouseDownPos = null;
       mouseHoldVideo = null;
+      suppressContextMenuUntil = 0;
+      detachHoldMoveListener();
       clearTimeout(keyHoldTimer);
       keyHoldTimer = 0;
       keyHoldCode = '';
       keyHoldVideo = null;
+      keyHoldWasArrowRight = false;
       holdState.active = false;
       holdState.trigger = '';
       holdState.keyCode = '';
       holdState.video = null;
-      v2.hideCornerHud?.();
+      v2.hideCornerHud?.(HOLD_HUD_ID);
     }
 
     const activeCtx = opts.ctx || getActiveVideoContext();
@@ -759,7 +547,7 @@
       lastSpeedDockState.title = title;
       v2.dock.registerButton({
         id: 'quick-speed',
-        icon: resolveDockIcon('speed', ['M2.5 5 7 8l-4.5 3V5ZM8.5 5 13 8l-4.5 3V5Z']),
+        icon: 'speed',
         label,
         title,
         order: 220,
@@ -829,7 +617,7 @@
   // =========================================================
 
   function applySpeedPref(ctx, force = false) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.rememberSpeed || holdState.active || !ctx?.video) return { applied: false, reason: 'skipped' };
 
     const targetRate = Number(prefs.defaultSpeed) || 1.0;
@@ -878,48 +666,19 @@
     return { applied: changed, rate: targetRate };
   }
 
-  // Clear Screen: NEVER trust aria-checked (hardcoded "true" on Douyin!)
-  function readClearScreenState(root) {
-    if (!root || !root.isConnected) return null;
-    const swWrap = root.querySelector(
-      '.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting'
-    );
-    if (swWrap) {
-      const checked = swWrap.querySelector('.xg-switch-checked, .douyin-player-switch-checked');
-      if (checked) return true;
-      const btn = swWrap.querySelector('button, .xg-switch, .douyin-player-switch');
-      if (btn) {
-        return (
-          btn.classList.contains('xg-switch-checked') ||
-          btn.classList.contains('douyin-player-switch-checked')
-        );
-      }
-    }
-
-    const hiddenArea = root.querySelector('.immersive-player-switch-on-hide-interaction-area');
-    if (hiddenArea) {
-      try {
-        const cs = getComputedStyle(hiddenArea);
-        return cs.display === 'none' || parseFloat(cs.opacity) < 0.05;
-      } catch (_) {}
-    }
-
-    return null;
-  }
-
   function readClearScreenStateForCtx(ctx) {
     if (!ctx) return { state: null, scope: null };
-    let st = readClearScreenState(ctx.slideRoot);
+    let st = v2.readClearScreenState(ctx.slideRoot);
     if (st !== null) return { state: st, scope: ctx.slideRoot };
     if (ctx.outerRoot && ctx.outerRoot !== ctx.slideRoot) {
-      st = readClearScreenState(ctx.outerRoot);
+      st = v2.readClearScreenState(ctx.outerRoot);
       if (st !== null) return { state: st, scope: ctx.outerRoot };
     }
     return { state: null, scope: null };
   }
 
   function applyClearScreenPref(ctx, force = false) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.rememberClearScreen || !ctx?.slideRoot) return { applied: false, reason: 'disabled' };
 
     const desired = !!prefs.clearScreenOn;
@@ -965,7 +724,7 @@
     const probeNodes = [toggleSpan, firstSvg, container].filter(Boolean);
 
     for (let i = 0; i < probeNodes.length; i++) {
-      let f = getReactFiber(probeNodes[i]);
+      let f = v2.getReactFiber(probeNodes[i]);
       for (let step = 0; step < 12 && f; step++, f = f.return) {
         const p = f.memoizedProps;
         if (p && typeof p.setSwitchStatus === 'function' && p.switchStatus !== undefined) {
@@ -1005,7 +764,7 @@
   }
 
   function applyDanmakuPref(ctx, force = false) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.rememberDanmaku || !ctx?.slideRoot) return { applied: false, reason: 'disabled' };
 
     const desired = prefs.danmakuOn ? 1 : 0;
@@ -1069,7 +828,7 @@
   }
 
   function applyClarityPref(ctx, force = false) {
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     const pref = prefs.preferredQuality;
     if (!pref || pref === 'auto' || !ctx?.playerRoot) return { applied: false, reason: 'auto' };
 
@@ -1110,7 +869,7 @@
 
   function applyAllPrefs(opts = {}) {
     const forceAll = !!opts.force;
-    const ctx = getActiveVideoContext();
+    const ctx = opts.ctx !== undefined ? opts.ctx : getActiveVideoContext();
     syncCaptureDockButton(ctx);
     if (!ctx) {
       syncSpeedDockButton(null);
@@ -1119,7 +878,6 @@
 
     if (ctx.sig !== lastAppliedSlideSig) {
       lastAppliedSlideSig = ctx.sig;
-      lastSlideChangeAt = Date.now();
     }
 
     const speed = applySpeedPref(ctx, forceAll || !!opts.forceSpeed);
@@ -1136,10 +894,36 @@
     };
   }
 
+  function scheduleSyncClearScreenFromDom(delayMs = 150) {
+    setTimeout(() => {
+      const ctx = getActiveVideoContext();
+      const { state: st } = readClearScreenStateForCtx(ctx);
+      if (ctx && typeof st === 'boolean' && st !== !!getPrefsFast().clearScreenOn) {
+        appliedClearSet.add(`${ctx.sig}|${st}`);
+        v2.setPref('clearScreenOn', st);
+      }
+    }, delayMs);
+  }
+
+  function scheduleSyncDanmakuFromDom(delayMs = 160) {
+    setTimeout(() => {
+      const ctx = getActiveVideoContext();
+      const ctrl = findDanmakuControllerForCtx(ctx);
+      if (ctx && ctrl && ctrl.status !== null) {
+        const nextOn = !!ctrl.status;
+        if (nextOn !== !!getPrefsFast().danmakuOn) {
+          appliedDanmakuSet.add(`${ctx.sig}|${ctrl.status}`);
+          v2.setPref('danmakuOn', nextOn);
+        }
+      }
+    }, delayMs);
+  }
+
   // Sync manual native controls back to prefs
   function onDocumentClickSyncPrefs(e) {
     const target = e.target;
     if (!(target instanceof Element)) return;
+    const prefs = getPrefsFast();
 
     // 1. Speed menu item click
     const speedItem = target.closest(
@@ -1149,8 +933,8 @@
       lastSpeedMenuClickAt = Date.now();
       const rate = parseFloat(speedItem.getAttribute('data-id'));
       if (Number.isFinite(rate) && rate >= 0.5 && rate <= 3.0) {
-        if (v2.getPref('rememberSpeed')) {
-          if (Math.abs(rate - (Number(v2.getPref('defaultSpeed')) || 1)) > 0.01) {
+        if (prefs.rememberSpeed) {
+          if (Math.abs(rate - (Number(prefs.defaultSpeed) || 1)) > 0.01) {
             v2.setPref('defaultSpeed', rate);
           }
         }
@@ -1164,43 +948,24 @@
     const clearBtn = target.closest(
       '.immersive-switch, .xgplayer-immersive-switch-setting, .douyin-player-immersive-switch-setting'
     );
-    if (clearBtn && !isApplyingClearScreen && v2.getPref('rememberClearScreen')) {
-      setTimeout(() => {
-        const ctx = getActiveVideoContext();
-        const { state: st } = readClearScreenStateForCtx(ctx);
-        if (ctx && typeof st === 'boolean' && st !== !!v2.getPref('clearScreenOn')) {
-          appliedClearSet.add(`${ctx.sig}|${st}`);
-          v2.setPref('clearScreenOn', st);
-        }
-      }, 150);
+    if (clearBtn && !isApplyingClearScreen && prefs.rememberClearScreen) {
+      scheduleSyncClearScreenFromDom(150);
       return;
     }
 
     // 3. Danmaku toggle manual click (ignore text input inside danmaku bar)
     const dmContainer = target.closest('[data-e2e="danmaku-container"], .danmakuContainer');
-    if (dmContainer && !isApplyingDanmaku && v2.getPref('rememberDanmaku') && !v2.isTypingElement(target)) {
+    if (dmContainer && !isApplyingDanmaku && prefs.rememberDanmaku && !v2.isTypingElement(target)) {
       if (target.closest('svg, span, button')) {
-        setTimeout(() => {
-          const ctx = getActiveVideoContext();
-          const ctrl = findDanmakuControllerForCtx(ctx);
-          if (ctx && ctrl && ctrl.status !== null) {
-            const nextOn = !!ctrl.status;
-            if (nextOn !== !!v2.getPref('danmakuOn')) {
-              appliedDanmakuSet.add(`${ctx.sig}|${ctrl.status}`);
-              v2.setPref('danmakuOn', nextOn);
-            }
-          }
-        }, 160);
+        scheduleSyncDanmakuFromDom(160);
       }
     }
   }
 
-  function onDocumentRateChange(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement)) return;
+  function onDocumentRateChange(video, _e, snap) {
     if (isApplyingSpeed || holdState.active) return;
 
-    const ctx = getActiveVideoContext();
+    const ctx = snap?.videoCtx && snap.videoCtx.video === video ? snap.videoCtx : getActiveVideoContext();
     if (!ctx || ctx.video !== video) return;
 
     // Always keep quick-speed pill synced even if rememberSpeed is OFF
@@ -1208,7 +973,7 @@
 
     if (Date.now() - lastProgrammaticSpeedAt < 250) return;
 
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
     if (!prefs.rememberSpeed) return;
 
     const targetRate = Number(prefs.defaultSpeed) || 1.0;
@@ -1251,25 +1016,21 @@
     }
   }
 
-  function onTrackLastPlaying(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement)) return;
+  function onTrackLastPlaying(video) {
     if (document.hidden || video.paused || video.ended) return;
-    if (video !== lastPlayingVideo && isIgnoredVideo(video)) return;
+    if (video !== lastPlayingVideo && v2.isIgnoredVideo(video)) return;
     lastPlayingVideo = video;
     lastPlayingAt = Date.now();
   }
 
-  function onTrackVideoEnded(e) {
-    if (e.target === lastPlayingVideo) {
+  function onTrackVideoEnded(video) {
+    if (video === lastPlayingVideo) {
       lastPlayingVideo = null;
       lastPlayingAt = 0;
     }
   }
 
-  function onDocumentPauseForBgPlay(e) {
-    const video = e.target;
-    if (!(video instanceof HTMLVideoElement)) return;
+  function onDocumentPauseForBgPlay(video) {
     if (!document.hidden) {
       if (video === lastPlayingVideo) {
         lastPlayingVideo = null;
@@ -1277,9 +1038,29 @@
       }
       return;
     }
-    if (v2.getPref('tabVisibilityMode') !== 'bgPlay') return;
+    if (getPrefsFast().tabVisibilityMode !== 'bgPlay') return;
     if (video === bgKeepVideo && Date.now() <= bgKeepUntil) {
       setTimeout(tryResumeBgVideo, 35);
+    }
+  }
+
+  function syncBgPlayListeners() {
+    const wantBg = getPrefsFast().tabVisibilityMode === 'bgPlay';
+    if (wantBg && bgPlayMediaUnsubs.length === 0) {
+      bgPlayMediaUnsubs = [
+        v2.bus.onMedia('play', onTrackLastPlaying),
+        v2.bus.onMedia('playing', onTrackLastPlaying),
+        v2.bus.onMedia('timeupdate', onTrackLastPlaying),
+        v2.bus.onMedia('ended', onTrackVideoEnded),
+        v2.bus.onMedia('pause', onDocumentPauseForBgPlay),
+      ];
+    } else if (!wantBg && bgPlayMediaUnsubs.length > 0) {
+      for (let i = 0; i < bgPlayMediaUnsubs.length; i++) bgPlayMediaUnsubs[i]();
+      bgPlayMediaUnsubs = [];
+      lastPlayingVideo = null;
+      lastPlayingAt = 0;
+      bgKeepVideo = null;
+      clearBgKeepTimers();
     }
   }
 
@@ -1352,11 +1133,34 @@
   // Feature 9: Hold-to-Speed, Wheel Volume & Frame Step / Micro-Scrub
   // =========================================================
 
+  function attachHoldMoveListener() {
+    if (holdMoveListenerAttached) return;
+    holdMoveListenerAttached = true;
+    window.addEventListener('pointermove', onPointerMoveRightHold, { passive: true, capture: true });
+  }
+
+  function detachHoldMoveListener() {
+    if (!holdMoveListenerAttached) return;
+    holdMoveListenerAttached = false;
+    window.removeEventListener('pointermove', onPointerMoveRightHold, true);
+  }
+
+  function syncWheelListener() {
+    const want = !!getPrefsFast().wheelVolumeEnabled;
+    if (want && !wheelListenerAttached) {
+      wheelListenerAttached = true;
+      window.addEventListener('wheel', onWheelVolume, { capture: true, passive: false });
+    } else if (!want && wheelListenerAttached) {
+      wheelListenerAttached = false;
+      window.removeEventListener('wheel', onWheelVolume, true);
+    }
+  }
+
   function startHoldSpeed(targetVideo = null, customRate = null, trigger = 'api') {
     const video = targetVideo instanceof HTMLVideoElement ? targetVideo : getActiveVideo();
     if (!video || !video.isConnected) return { ok: false, reason: 'no_video' };
 
-    const rate = Number(customRate || v2.getPref('holdSpeedRate')) || 2.0;
+    const rate = Number(customRate || getPrefsFast().holdSpeedRate) || 2.0;
 
     if (!holdState.active) {
       holdState.preRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1.0;
@@ -1380,6 +1184,7 @@
     }
 
     v2.showCornerHud(`${formatRate(rate)}x ⏩ 长按倍速中`, 0, {
+      id: HOLD_HUD_ID,
       persistent: true,
       tone: 'accent',
       anchorVideo: video,
@@ -1389,7 +1194,7 @@
     return { ok: true, preRate: holdState.preRate, activeRate: rate };
   }
 
-  function stopHoldSpeed() {
+  function stopHoldSpeed(opts = {}) {
     if (!holdState.active) return { ok: false, restoredRate: null };
 
     const video = holdState.video;
@@ -1399,6 +1204,10 @@
     holdState.trigger = '';
     holdState.keyCode = '';
     holdState.video = null;
+    detachHoldMoveListener();
+    if (!opts.keepContextMenuSuppress) {
+      suppressContextMenuUntil = 0;
+    }
 
     if (video && video.isConnected) {
       isApplyingSpeed = true;
@@ -1415,7 +1224,7 @@
       }
     }
 
-    v2.hideCornerHud();
+    v2.hideCornerHud(HOLD_HUD_ID);
     syncSpeedDockButton(null, restoredRate);
     return { ok: true, restoredRate };
   }
@@ -1425,11 +1234,14 @@
     mouseHoldTimer = 0;
     mouseDownPos = null;
     mouseHoldVideo = null;
+    suppressContextMenuUntil = 0;
+    detachHoldMoveListener();
 
     clearTimeout(keyHoldTimer);
     keyHoldTimer = 0;
     keyHoldCode = '';
     keyHoldVideo = null;
+    keyHoldWasArrowRight = false;
 
     if (holdState.active) {
       stopHoldSpeed();
@@ -1454,7 +1266,7 @@
 
   function onPointerDownRightHold(e) {
     if (e.button !== 2) return;
-    if (!v2.getPref('holdSpeedEnabled') || v2.isSettingsOpen()) return;
+    if (!getPrefsFast().holdSpeedEnabled || v2.isSettingsOpen()) return;
 
     const video = getActiveVideo();
     if (!video || video.paused || video.ended) return;
@@ -1463,10 +1275,14 @@
     clearTimeout(mouseHoldTimer);
     mouseDownPos = { x: e.clientX, y: e.clientY };
     mouseHoldVideo = video;
+    attachHoldMoveListener();
 
     mouseHoldTimer = setTimeout(() => {
       mouseHoldTimer = 0;
-      if (!mouseHoldVideo || !mouseHoldVideo.isConnected || mouseHoldVideo.paused) return;
+      if (!mouseHoldVideo || !mouseHoldVideo.isConnected || mouseHoldVideo.paused) {
+        detachHoldMoveListener();
+        return;
+      }
       suppressContextMenuUntil = Date.now() + 8000;
       startHoldSpeed(mouseHoldVideo, null, 'mouse');
     }, MOUSE_HOLD_DELAY_MS);
@@ -1486,6 +1302,7 @@
       mouseHoldTimer = 0;
       mouseDownPos = null;
       mouseHoldVideo = null;
+      detachHoldMoveListener();
     }
   }
 
@@ -1499,7 +1316,9 @@
     if (holdState.active && holdState.trigger === 'mouse') {
       // Suppress the contextmenu event that Windows fires right on right-button release
       suppressContextMenuUntil = Date.now() + 450;
-      stopHoldSpeed();
+      stopHoldSpeed({ keepContextMenuSuppress: true });
+    } else {
+      detachHoldMoveListener();
     }
   }
 
@@ -1540,7 +1359,9 @@
   }
 
   function onWheelVolume(e) {
-    if (!v2.getPref('wheelVolumeEnabled')) return;
+    // Never hijack Ctrl+wheel browser zoom or touchpad pinch-zoom
+    if (e.ctrlKey || e.metaKey) return;
+    if (!getPrefsFast().wheelVolumeEnabled) return;
     if (v2.isSettingsOpen()) return;
 
     const target = e.target;
@@ -1632,11 +1453,12 @@
   }
 
   function onGlobalKeyDown(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (v2.isSettingsOpen() || v2.isTypingElement()) return;
 
-    const prefs = v2.getPrefs();
+    const prefs = getPrefsFast();
 
-    // 1. Alt+S: One-click clean frame capture
+    // 1. Alt+S: One-click clean frame capture (guarded against key repeat & re-entrancy)
     if (
       prefs.frameCaptureEnabled &&
       e.altKey &&
@@ -1647,6 +1469,7 @@
     ) {
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
       captureFrame();
       return;
     }
@@ -1691,7 +1514,6 @@
         return;
       }
       if (e.repeat) {
-        // Prevent Douyin repeated ArrowRight seeks while our hold timer is counting down
         if (keyHoldTimer && keyHoldCode === code) {
           e.preventDefault();
           e.stopPropagation();
@@ -1702,16 +1524,18 @@
       const video = getActiveVideo();
       if (!video || video.paused || video.ended) return;
 
-      // For Backquote / `>`, prevent default right away; for ArrowRight let quick tap work normally
-      if (code === 'Backquote' || e.key === '>') {
-        e.preventDefault();
-      }
+      // Prevent native keydown/keyup mismatch & clash with Douyin native long-press-→;
+      // a quick tap (< 240ms) on ArrowRight performs +5s seek cleanly on keyup.
+      e.preventDefault();
+      e.stopPropagation();
 
       clearTimeout(keyHoldTimer);
       keyHoldCode = code;
       keyHoldVideo = video;
+      keyHoldWasArrowRight = code === 'ArrowRight';
       keyHoldTimer = setTimeout(() => {
         keyHoldTimer = 0;
+        keyHoldWasArrowRight = false;
         if (!keyHoldVideo || !keyHoldVideo.isConnected || keyHoldVideo.paused) return;
         holdState.keyCode = keyHoldCode;
         startHoldSpeed(keyHoldVideo, null, 'key');
@@ -1723,26 +1547,9 @@
     if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.repeat) {
       const lower = (e.key || '').toLowerCase();
       if (lower === 'j' && prefs.rememberClearScreen && !isApplyingClearScreen) {
-        setTimeout(() => {
-          const ctx = getActiveVideoContext();
-          const { state: st } = readClearScreenStateForCtx(ctx);
-          if (ctx && typeof st === 'boolean' && st !== !!v2.getPref('clearScreenOn')) {
-            appliedClearSet.add(`${ctx.sig}|${st}`);
-            v2.setPref('clearScreenOn', st);
-          }
-        }, 160);
+        scheduleSyncClearScreenFromDom(160);
       } else if (lower === 'b' && prefs.rememberDanmaku && !isApplyingDanmaku) {
-        setTimeout(() => {
-          const ctx = getActiveVideoContext();
-          const ctrl = findDanmakuControllerForCtx(ctx);
-          if (ctx && ctrl && ctrl.status !== null) {
-            const nextOn = !!ctrl.status;
-            if (nextOn !== !!v2.getPref('danmakuOn')) {
-              appliedDanmakuSet.add(`${ctx.sig}|${ctrl.status}`);
-              v2.setPref('danmakuOn', nextOn);
-            }
-          }
-        }, 180);
+        scheduleSyncDanmakuFromDom(180);
       }
     }
   }
@@ -1750,10 +1557,18 @@
   function onGlobalKeyUp(e) {
     const code = e.code;
     if (keyHoldTimer && code === keyHoldCode) {
+      const wasQuickArrowRight = keyHoldWasArrowRight;
+      const tapVideo = keyHoldVideo;
       clearTimeout(keyHoldTimer);
       keyHoldTimer = 0;
       keyHoldCode = '';
       keyHoldVideo = null;
+      keyHoldWasArrowRight = false;
+      if (wasQuickArrowRight && tapVideo && tapVideo.isConnected) {
+        e.preventDefault();
+        e.stopPropagation();
+        scrubBy(MICRO_SCRUB_SEC, tapVideo);
+      }
     }
     if (holdState.active && holdState.trigger === 'key' && (!holdState.keyCode || code === holdState.keyCode)) {
       e.preventDefault();
@@ -1763,7 +1578,7 @@
   }
 
   // =========================================================
-  // Lifecycle & Observers
+  // Lifecycle & Shared Bus Subscriptions
   // =========================================================
 
   function schedulePrefSync(delayMs = 180, opts = {}) {
@@ -1771,40 +1586,37 @@
     clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
       syncTimer = 0;
-      applyAllPrefs(syncOpts);
+      if (!document.hidden) applyAllPrefs(syncOpts);
     }, delayMs);
   }
 
+  function needsPeriodicPrefRetry(prefs = getPrefsFast()) {
+    return (
+      prefs.preferredQuality !== 'auto' ||
+      !!prefs.rememberClearScreen ||
+      !!prefs.rememberDanmaku
+    );
+  }
+
   function startListeners() {
-    // Capture & Pref sync triggers on video media events
+    // Media triggers via shared v2.bus (no duplicate playing listener!)
     for (const ev of ['loadedmetadata', 'loadeddata', 'canplay', 'playing']) {
-      document.addEventListener(
-        ev,
-        (e) => {
-          if (e.target instanceof HTMLVideoElement && !isIgnoredVideo(e.target)) {
-            schedulePrefSync(140, false);
-          }
-        },
-        true
-      );
+      v2.bus.onMedia(ev, () => schedulePrefSync(140, false));
     }
+    v2.bus.onMedia('ratechange', onDocumentRateChange);
+    v2.bus.onVisibilityChange(() => onVisibilityChange());
 
-    document.addEventListener('play', onTrackLastPlaying, true);
-    document.addEventListener('playing', onTrackLastPlaying, true);
-    document.addEventListener('timeupdate', onTrackLastPlaying, true);
-    document.addEventListener('ended', onTrackVideoEnded, true);
-    document.addEventListener('ratechange', onDocumentRateChange, true);
+    // Pref-gated bgPlay & non-passive wheel listeners (0 idle overhead when OFF!)
+    syncBgPlayListeners();
+    syncWheelListener();
+
     document.addEventListener('click', onDocumentClickSyncPrefs, true);
-    document.addEventListener('pause', onDocumentPauseForBgPlay, true);
-    document.addEventListener('visibilitychange', onVisibilityChange);
 
-    // Feature 9 listeners
+    // Feature 9 listeners (pointermove attached dynamically only while holding!)
     window.addEventListener('pointerdown', onPointerDownRightHold, true);
-    window.addEventListener('pointermove', onPointerMoveRightHold, { passive: true, capture: true });
     window.addEventListener('pointerup', onPointerUpRightHold, true);
     window.addEventListener('pointercancel', cancelAllHoldTimersAndStop, true);
     window.addEventListener('contextmenu', onContextMenuGuard, true);
-    window.addEventListener('wheel', onWheelVolume, { capture: true, passive: false });
     window.addEventListener('keydown', onGlobalKeyDown, true);
     window.addEventListener('keyup', onGlobalKeyUp, true);
     window.addEventListener('blur', cancelAllHoldTimersAndStop);
@@ -1814,7 +1626,13 @@
       if (changedKeys.includes('frameCaptureEnabled')) {
         syncCaptureDockButton();
       }
-      if (changedKeys.includes('holdSpeedEnabled') && !v2.getPref('holdSpeedEnabled')) {
+      if (changedKeys.includes('wheelVolumeEnabled')) {
+        syncWheelListener();
+      }
+      if (changedKeys.includes('tabVisibilityMode')) {
+        syncBgPlayListeners();
+      }
+      if (changedKeys.includes('holdSpeedEnabled') && !getPrefsFast().holdSpeedEnabled) {
         cancelAllHoldTimersAndStop();
       }
       const forceSpeed = changedKeys.includes('rememberSpeed') || changedKeys.includes('defaultSpeed');
@@ -1826,61 +1644,50 @@
       }
     });
 
-    // Observe structural slide / modal / player changes
-    domObserver = new MutationObserver((mutations) => {
-      let relevant = false;
-      for (let i = 0; i < mutations.length; i++) {
-        const m = mutations[i];
-        if (m.target instanceof Element && v2.isInsideCompanionUi(m.target)) continue;
-        if (m.type === 'attributes') {
-          relevant = true;
-          break;
-        }
-        for (let j = 0; j < m.addedNodes.length; j++) {
-          const n = m.addedNodes[j];
-          if (n.nodeType === 1 && n.childElementCount > 0 && !v2.isInsideCompanionUi(n)) {
-            relevant = true;
-            break;
-          }
-        }
-        if (relevant) break;
-      }
-      if (relevant) schedulePrefSync(240, false);
+    // Shared bus subscriptions (replaces per-file MutationObserver & 1100ms setInterval!)
+    v2.bus.onActiveVideoChange((snap) => {
+      const ctx = snap.videoCtx;
+      syncCaptureDockButton(ctx);
+      syncSpeedDockButton(ctx);
+      if (ctx) schedulePrefSync(120, false);
     });
 
-    const attachDomObserver = () => {
-      if (!document.body) return;
-      domObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-e2e', 'data-e2e-vid'],
-      });
-      syncCaptureDockButton();
-      syncSpeedDockButton();
-      schedulePrefSync(300, false);
-    };
+    v2.bus.onModalChange((snap) => {
+      const ctx = snap.videoCtx;
+      syncCaptureDockButton(ctx);
+      syncSpeedDockButton(ctx);
+      if (ctx) schedulePrefSync(120, false);
+    });
 
-    if (document.body) attachDomObserver();
-    else document.addEventListener('DOMContentLoaded', attachDomObserver, { once: true });
+    v2.bus.onDomMutation(() => {
+      if (needsPeriodicPrefRetry() || getPrefsFast().rememberSpeed) {
+        schedulePrefSync(240, false);
+      }
+    }, v2.bus.MUT_SLIDE);
 
-    // Periodic light sync for delayed clarity menus / slide changes
-    heartbeatTimer = setInterval(() => {
-      if (document.hidden) return;
+    v2.bus.onTick((snap) => {
+      const ctx = snap.videoCtx;
+      syncCaptureDockButton(ctx);
+      syncSpeedDockButton(ctx);
+      if (!ctx) return;
+      if (ctx.sig !== lastAppliedSlideSig) {
+        applyAllPrefs({ ctx, force: false });
+      } else {
+        const prefs = getPrefsFast();
+        if (prefs.preferredQuality !== 'auto') applyClarityPref(ctx, false);
+        if (prefs.rememberClearScreen) applyClearScreenPref(ctx, false);
+        if (prefs.rememberDanmaku) applyDanmakuPref(ctx, false);
+      }
+    });
+
+    const boot = () => {
       const ctx = getActiveVideoContext();
       syncCaptureDockButton(ctx);
       syncSpeedDockButton(ctx);
-      if (ctx) {
-        if (ctx.sig !== lastAppliedSlideSig) {
-          applyAllPrefs({ force: false });
-        } else {
-          // Retry late-mounting clarity/danmaku/clear-screen controls quietly (guarded per slide)
-          if (v2.getPref('preferredQuality') !== 'auto') applyClarityPref(ctx, false);
-          if (v2.getPref('rememberClearScreen')) applyClearScreenPref(ctx, false);
-          if (v2.getPref('rememberDanmaku')) applyDanmakuPref(ctx, false);
-        }
-      }
-    }, 1100);
+      schedulePrefSync(300, false);
+    };
+    if (document.body) boot();
+    else document.addEventListener('DOMContentLoaded', boot, { once: true });
   }
 
   // =========================================================

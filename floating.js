@@ -7,7 +7,15 @@
 
   const STORAGE_FLOAT_KEY = 'dy_im_anchor_float_v1';
   const MAX_RENDER_MESSAGES = 45;
+  // Steady poll only used while in Document PiP with the main tab hidden (PiP must keep updating).
   const POLL_MS = 300;
+  // Safety-net poll when the IM list MutationObserver drives updates.
+  const FALLBACK_POLL_MS = 1500;
+  // Throttle window for list-mutation-triggered polls.
+  const MUTATION_POLL_DELAY_MS = 120;
+  // Ignore header dblclick this long after a single-click expand of the collapsed header.
+  const DBLCLICK_AFTER_EXPAND_MS = 600;
+  const LIST_CLASS = 'messageMessageListlist';
   const MIN_W = 216;
   const MAX_W = 640;
   const MIN_H = 230;
@@ -226,10 +234,17 @@
       this.state = loadFloatState();
       this.pipWin = null;
       this.pollTimer = 0;
+      this.pollTimerMs = 0;
+      this.listObserver = null;
+      this.observedList = null;
+      this.moPollTimer = 0;
+      this.moPollWin = null;
+      this.resizeRaf = 0;
+      this.clickExpandAt = 0;
+      this.draftConvId = '';
       this.lastFastKey = '';
       this.lastSignature = '';
       this.lastConvId = '';
-      this.lastTailKey = '';
       this.lastRecalledCount = 0;
       this.lastOpponentName = '';
       this.lastRecordedFriendKey = '';
@@ -261,12 +276,38 @@
       this.observeResponsiveSize();
       this.startPollingIfOpen();
 
-      window.addEventListener('resize', () => this.clampIntoViewport());
+      window.addEventListener('resize', () => {
+        if (this.resizeRaf || !this.state.open || this.pipWin) return;
+        this.resizeRaf = requestAnimationFrame(() => {
+          this.resizeRaf = 0;
+          this.clampIntoViewport();
+        });
+      });
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && this.state.open) {
+        if (!this.state.open) return;
+        this.reschedulePoll();
+        if (!document.hidden) {
           this.pollOnce(false, false);
         }
       });
+    }
+
+    // rAF on the window that actually hosts the float (PiP window when open): the opener's rAF
+    // is paused while the main tab is hidden, which is the normal state while using PiP.
+    raf(fn) {
+      const w = this.getHostWin();
+      try {
+        return w.requestAnimationFrame(fn);
+      } catch (_) {
+        return requestAnimationFrame(fn);
+      }
+    }
+
+    getLiveConvId() {
+      const list = API.getPrimaryList();
+      if (!list) return '';
+      const id = API.getInternals(list)?.convId || '';
+      return id && id !== 'default' ? id : '';
     }
 
     getHostDoc() {
@@ -365,6 +406,8 @@
 
       header.addEventListener('dblclick', (e) => {
         if (e.target.closest('button') || this.pipWin) return;
+        // The first click of a double-click already expanded a collapsed window (header pointerup)
+        if (Date.now() - this.clickExpandAt < DBLCLICK_AFTER_EXPAND_MS) return;
         this.setCollapsed(!this.state.collapsed);
       });
 
@@ -386,7 +429,7 @@
           this.unreadCount = 0;
           this.updateBadges();
         }
-      });
+      }, { passive: true });
 
       const newPill = document.createElement('button');
       newPill.type = 'button';
@@ -451,6 +494,17 @@
       };
 
       input.addEventListener('input', syncInputUi);
+      // Remember which conversation a draft was started in, so it can't silently go to another friend.
+      // Prefer the conversation currently rendered in the float (lastConvId) over getLiveConvId() so
+      // typing during a poll-lag window still binds to the friend the user is looking at.
+      input.addEventListener('input', () => {
+        if (!input.value.trim()) {
+          this.draftConvId = '';
+        } else if (!this.draftConvId) {
+          const shownConvId = this.lastConvId && this.lastConvId !== 'default' ? this.lastConvId : '';
+          this.draftConvId = shownConvId || this.getLiveConvId();
+        }
+      });
       // Isolate typing from Douyin global video hotkeys (Space/M/X/Z/Arrow keys on keydown/keyup/keypress)
       input.addEventListener('keyup', (e) => e.stopPropagation());
       input.addEventListener('keypress', (e) => e.stopPropagation());
@@ -524,7 +578,7 @@
       win.addEventListener('pointermove', (e) => {
         this.pendingMouse = { x: e.clientX, y: e.clientY };
         if (this.specularRaf) return;
-        this.specularRaf = requestAnimationFrame(() => {
+        this.specularRaf = this.raf(() => {
           this.specularRaf = 0;
           if (!this.pendingMouse) return;
           const r = this.cachedWinRect || win.getBoundingClientRect();
@@ -594,6 +648,7 @@
       });
 
       document.addEventListener('pointerdown', (e) => {
+        if (!this.state.open) return;
         if (this.ctxMenuEl && !this.ctxMenuEl.contains(e.target)) {
           this.closeContextMenu();
         }
@@ -604,6 +659,7 @@
       }, true);
 
       document.addEventListener('keydown', (e) => {
+        if (!this.state.open) return;
         if (e.key === 'Escape' && this.ctxMenuEl) {
           this.closeContextMenu();
         }
@@ -647,12 +703,13 @@
         if (input.placeholder !== nextPh) input.placeholder = nextPh;
         syncInputUi();
         if (!this.userScrolledUp) {
-          requestAnimationFrame(() => this.scrollBodyToBottom(false));
+          this.raf(() => this.scrollBodyToBottom(false));
         }
       };
 
       if (typeof ResizeObserver === 'function') {
         this.resizeObserver = new ResizeObserver((entries) => {
+          if (!this.state.open) return;
           const r = entries[0]?.contentRect;
           if (r && r.width > 0 && r.height > 0) {
             updateTiers(r.width, r.height);
@@ -716,6 +773,7 @@
             saveFloatState(this.state);
             this.refreshOpacityState(420);
           } else if (this.state.collapsed) {
+            this.clickExpandAt = Date.now();
             this.setCollapsed(false);
           }
         };
@@ -882,7 +940,7 @@
         this.unreadCount = 0;
         this.updateBadges();
         this._updateTiers?.(this.state.w, this.state.h);
-        requestAnimationFrame(() => this.scrollBodyToBottom(false));
+        this.raf(() => this.scrollBodyToBottom(false));
       } else {
         this.cachedWinRect = this.el.win.getBoundingClientRect();
       }
@@ -907,14 +965,13 @@
       this.refreshOpacityState(1800);
 
       this.resetRenderCache();
-      this.pollOnce(true, true);
+      // startPollingIfOpen() performs the single initial (cascade) render
       this.startPollingIfOpen();
     }
 
     resetRenderCache() {
       this.lastFastKey = '';
       this.lastSignature = '';
-      this.lastTailKey = '';
       this.lastRecalledCount = 0;
       this.lastRenderedTs = 0;
       this.renderedIds = [];
@@ -966,7 +1023,7 @@
       replyWrap.classList.add('is-open');
       this.isPointerActive = true;
       this.refreshOpacityState(0);
-      requestAnimationFrame(() => input.focus());
+      this.raf(() => input.focus());
     }
 
     clearReplyTarget() {
@@ -1158,18 +1215,25 @@
         this.el.win.classList.remove('is-collapsed', 'is-dimmed');
         this.el.win.classList.add('is-pip');
         pip.document.body.appendChild(this.el.win);
+        // A glow frame queued on the (possibly hidden) opener may never fire; don't let it block new ones
+        this.specularRaf = 0;
         this._updateTiers?.(pip.innerWidth, pip.innerHeight);
-        requestAnimationFrame(() => this.scrollBodyToBottom(false));
+        this.raf(() => this.scrollBodyToBottom(false));
+        this.reschedulePoll();
 
         pip.addEventListener('pagehide', () => {
           this.closeContextMenu();
+          // Timers/rAF queued on the PiP window die with it
+          if (this.moPollWin === pip) this.cancelMutationPoll();
+          this.specularRaf = 0;
           this.pipWin = null;
           this.el.win.classList.remove('is-pip');
           document.body.appendChild(this.el.win);
           this.applyGeometry();
           this.applyVisibility();
           this.refreshOpacityState(420);
-          requestAnimationFrame(() => this.scrollBodyToBottom(false));
+          this.raf(() => this.scrollBodyToBottom(false));
+          this.reschedulePoll();
         });
       } catch (_) {
         this.pipWin = null;
@@ -1178,15 +1242,26 @@
       }
     }
 
+    // Updates are driven by a MutationObserver on the IM list (bound in pollOnce) plus a slow
+    // fallback poll; while in PiP with the main tab hidden a steady POLL_MS poll keeps PiP live.
     startPollingIfOpen() {
       this.stopPolling();
       if (!this.state.open) return;
       this.pollOnce(true, true);
+      this.reschedulePoll();
+    }
+
+    reschedulePoll() {
+      if (!this.state.open) return;
+      const ms = (this.pipWin && document.hidden) ? POLL_MS : FALLBACK_POLL_MS;
+      if (this.pollTimer && this.pollTimerMs === ms) return;
+      if (this.pollTimer) clearInterval(this.pollTimer);
+      this.pollTimerMs = ms;
       this.pollTimer = setInterval(() => {
         // Skip background work when tab is hidden unless desktop PiP window is active
         if (document.hidden && !this.pipWin) return;
         this.pollOnce(false, false);
-      }, POLL_MS);
+      }, ms);
     }
 
     stopPolling() {
@@ -1194,6 +1269,75 @@
         clearInterval(this.pollTimer);
         this.pollTimer = 0;
       }
+      this.pollTimerMs = 0;
+      this.cancelMutationPoll();
+      this.unbindListObserver();
+    }
+
+    bindListObserver(list) {
+      if (typeof MutationObserver !== 'function' || !list) return;
+      if (this.observedList === list) return;
+      this.unbindListObserver();
+      // Observe the StackLayout container (not just the list) so a replaced list node is noticed too
+      const pageRoot = list.closest('.StackLayoutpagespageRoot, [class*="StackLayoutpagespageRoot"]');
+      const root = (pageRoot && pageRoot.parentElement) || list.parentElement || list;
+      this.observedList = list;
+      this.listObserver = new MutationObserver((records) => this.onListMutations(records));
+      this.listObserver.observe(root, { childList: true, subtree: true, characterData: true });
+    }
+
+    unbindListObserver() {
+      if (this.listObserver) {
+        this.listObserver.disconnect();
+        this.listObserver = null;
+      }
+      this.observedList = null;
+    }
+
+    onListMutations(records) {
+      if (!this.state.open || this.moPollTimer) return;
+      if (document.hidden && !this.pipWin) return;
+      const list = this.observedList;
+      let relevant = !list || !list.isConnected;
+      for (let i = 0; !relevant && i < records.length; i++) {
+        const rec = records[i];
+        // Ignore unrelated container churn (e.g. typing in the native editor, sidebar previews)
+        if (list.contains(rec.target)) {
+          relevant = true;
+          break;
+        }
+        const added = rec.addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (n.nodeType === 1 && (n.classList.contains(LIST_CLASS) || n.getElementsByClassName(LIST_CLASS).length > 0)) {
+            relevant = true;
+            break;
+          }
+        }
+      }
+      if (relevant) this.scheduleMutationPoll();
+    }
+
+    scheduleMutationPoll() {
+      if (this.moPollTimer) return;
+      // Host window timers: the PiP window is visible, so its timers aren't background-throttled
+      const w = this.getHostWin();
+      this.moPollWin = w;
+      this.moPollTimer = w.setTimeout(() => {
+        this.moPollTimer = 0;
+        this.moPollWin = null;
+        this.pollOnce(false, false);
+      }, MUTATION_POLL_DELAY_MS);
+    }
+
+    cancelMutationPoll() {
+      if (this.moPollTimer) {
+        try {
+          (this.moPollWin || window).clearTimeout(this.moPollTimer);
+        } catch (_) {}
+      }
+      this.moPollTimer = 0;
+      this.moPollWin = null;
     }
 
     scrollBodyToBottom(smooth = false) {
@@ -1219,10 +1363,12 @@
 
     pollOnce(forceScroll, isInitialCascade = false) {
       if (!this.state.open) return;
-      const list = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
-      const { dot, avatar, title, body } = this.el;
+      const list = API.getPrimaryList();
+      const { dot, title, body } = this.el;
 
       if (!list) {
+        // Fallback poll re-binds when the list comes back; don't keep observing a stale container
+        this.unbindListObserver();
         dot.classList.add('is-offline');
         if (this.lastFastKey !== '__offline__') {
           this.lastFastKey = '__offline__';
@@ -1237,11 +1383,23 @@
       }
 
       dot.classList.remove('is-offline');
+      this.bindListObserver(list);
       const internals = API.getInternals(list);
       const syProps = internals?.syProps;
       const rows = syProps?.rows;
       const convId = internals?.convId || 'default';
-      if (!Array.isArray(rows) || rows.length === 0) return;
+      if (!Array.isArray(rows) || rows.length === 0) {
+        // Only treat as a real empty conversation (brand-new DM) when React explicitly gave us
+        // an empty rows array and a concrete convId — never on a fiber miss (syProps == null)
+        // or a fallback downgrade from a real convId to 'default' / 'name:...'.
+        const hasRealPrev =
+          !!this.lastConvId && this.lastConvId !== 'default' && !this.lastConvId.startsWith('name:');
+        const isFallbackDowngrade = hasRealPrev && convId.startsWith('name:');
+        if (Array.isArray(rows) && convId && convId !== 'default' && !isFallbackDowngrade) {
+          this.renderEmptyConversation(list, convId, forceScroll);
+        }
+        return;
+      }
 
       // Zero-allocation fast path: includes recall count across visible tail so recalling any recent message updates immediately
       const lastRaw = rows[rows.length - 1];
@@ -1254,27 +1412,7 @@
       if (!forceScroll && fastKey === this.lastFastKey) return;
       this.lastFastKey = fastKey;
 
-      const op = getOpponentMeta(list);
-      this.lastOpponentName = op.name;
-      const friendKey = `${convId}|${op.name || ''}|${op.avatar || ''}`;
-      if (op.name && op.name !== '私信' && friendKey !== this.lastRecordedFriendKey) {
-        this.lastRecordedFriendKey = friendKey;
-        try {
-          API.v2?.recordRecentFriend?.({
-            convId,
-            name: op.name,
-            avatar: op.avatar || '',
-            updatedAt: Date.now(),
-          });
-        } catch (_) {}
-      }
-      title.textContent = op.name ? `最新 · ${op.name}` : '最新消息';
-      if (op.avatar) {
-        if (avatar.src !== op.avatar) avatar.src = op.avatar;
-        avatar.style.display = '';
-      } else {
-        avatar.style.display = 'none';
-      }
+      const op = this.applyConvHeader(list, convId);
 
       const visibleRows = [];
       for (let i = Math.max(0, rows.length - MAX_RENDER_MESSAGES - 20); i < rows.length; i++) {
@@ -1332,7 +1470,6 @@
 
       this.lastSignature = sig;
       this.lastConvId = convId;
-      this.lastTailKey = tailKey;
       this.lastRecalledCount = recalledCount;
 
       if (!isSameConv) {
@@ -1357,8 +1494,58 @@
 
       if (wasNearBottom) {
         this.scrollBodyToBottom(addedCount > 0 && isSameConv && !forceScroll);
-        requestAnimationFrame(() => this.scrollBodyToBottom(false));
+        this.raf(() => this.scrollBodyToBottom(false));
       }
+      this.updateBadges();
+    }
+
+    applyConvHeader(list, convId) {
+      const { avatar, title } = this.el;
+      const op = getOpponentMeta(list);
+      this.lastOpponentName = op.name;
+      const friendKey = `${convId}|${op.name || ''}|${op.avatar || ''}`;
+      if (op.name && op.name !== '私信' && friendKey !== this.lastRecordedFriendKey) {
+        this.lastRecordedFriendKey = friendKey;
+        try {
+          API.v2?.recordRecentFriend?.({
+            convId,
+            name: op.name,
+            avatar: op.avatar || '',
+            updatedAt: Date.now(),
+          });
+        } catch (_) {}
+      }
+      title.textContent = op.name ? `最新 · ${op.name}` : '最新消息';
+      if (op.avatar) {
+        if (avatar.src !== op.avatar) avatar.src = op.avatar;
+        avatar.style.display = '';
+      } else {
+        avatar.style.display = 'none';
+      }
+      return op;
+    }
+
+    renderEmptyConversation(list, convId, force) {
+      const fastKey = `${convId}|empty`;
+      if (!force && fastKey === this.lastFastKey) return;
+      this.lastFastKey = fastKey;
+      const isSameConv = convId === this.lastConvId;
+      // Same chat momentarily reporting no rows (reload): keep what is already rendered
+      if (isSameConv && this.renderedIds.length > 0) return;
+
+      this.applyConvHeader(list, convId);
+      this.lastConvId = convId;
+      this.lastSignature = '';
+      this.lastRecalledCount = 0;
+      this.lastRenderedTs = 0;
+      this.renderedIds = [];
+      if (!isSameConv) {
+        this.unreadCount = 0;
+        this.userScrolledUp = false;
+        this.clearReplyTarget();
+        this.closeContextMenu();
+      }
+      this.el.body.innerHTML = '<div class="dy-im-float-empty">还没有聊天记录，<br>可以在下方输入框发送第一条消息。</div>';
       this.updateBadges();
     }
 
@@ -1614,10 +1801,17 @@
         return;
       }
 
+      // Guard: a draft typed while chatting with friend A must not silently go to friend B.
+      // Re-arm to the current chat so a second send is a deliberate choice (text is kept).
+      const liveConvId = this.getLiveConvId();
+      if (this.draftConvId && liveConvId && liveConvId !== this.draftConvId) {
+        this.draftConvId = liveConvId;
+        this.pollOnce(true, false);
+        this.showMiniToast('好友已切换，草稿未发送；确认后再发送一次');
+        return;
+      }
       // Guard against sending a reply meant for friend A into friend B during a rapid conversation switch
-      const liveList = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
-      const liveConvId = liveList ? API.getInternals(liveList)?.convId : null;
-      if (this.lastConvId && liveConvId && liveConvId !== this.lastConvId) {
+      if (this.lastConvId && this.lastConvId !== 'default' && liveConvId && liveConvId !== this.lastConvId) {
         this.pollOnce(true, false);
         this.showMiniToast('好友会话已切换，请确认后再发送');
         return;
@@ -1651,6 +1845,7 @@
         nativeSendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
 
         input.value = '';
+        this.draftConvId = '';
         this.clearReplyTarget();
         syncInputUi();
 
@@ -1683,12 +1878,15 @@
 
   API.toggleFloating = () => ensureFloat().toggle();
   API.openFloating = () => ensureFloat().open();
-  API.closeFloating = () => ensureFloat().close();
+  // Closing never needs to instantiate the window
+  API.closeFloating = () => {
+    if (floatInstance) floatInstance.close();
+  };
   API.isFloatingOpen = () => !!(floatInstance && floatInstance.state.open);
   API.getFloating = () => ensureFloat();
   API.getOpponentMeta = (list) => getOpponentMeta(list || API.getPrimaryList?.());
   API.getCurrentConversationMeta = () => {
-    const list = API.getPrimaryList ? API.getPrimaryList() : document.getElementsByClassName('messageMessageListlist')[0];
+    const list = API.getPrimaryList();
     if (!list) return null;
     const convId = API.getInternals?.(list)?.convId || '';
     const op = getOpponentMeta(list);
@@ -1721,7 +1919,7 @@
       if (fl.state.collapsed) fl.setCollapsed(false);
       fl.pollOnce(false, false);
     }
-    const list = API.getPrimaryList ? API.getPrimaryList() : null;
+    const list = API.getPrimaryList();
     const opName = opponentName || fl.lastOpponentName || (list ? getOpponentMeta(list).name : '') || '对方';
     fl.setReplyTarget(msg, opName);
     setTimeout(() => {

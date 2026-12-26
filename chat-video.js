@@ -3,7 +3,7 @@
 
   const API = window.__DY_IM_ANCHOR_V1__;
   const v2 = API?.v2 || window.__DY_CHAT_COMPANION_V2__;
-  if (!API || !v2 || v2.__chatVideoInit) return;
+  if (!API || !v2 || !v2.bus || v2.__chatVideoInit) return;
   v2.__chatVideoInit = true;
 
   // =========================================================
@@ -13,7 +13,6 @@
   const WATCHED_STORAGE_KEY = 'dy_companion_v2_watched_v1';
   const MAX_WATCHED_ENTRIES = 1500;
   const MEDIA_MSG_TYPES = new Set([8, 77, 105, 110]);
-  const AWEME_ID_RE = /^\d{12,24}$/;
   const GENERIC_NAMES = new Set(['', '私信', '默认', 'default', '消息', '聊天', '对方']);
 
   const CARD_BADGE_HOST_SELECTORS = [
@@ -28,218 +27,6 @@
     '.MessageItemShareAwemecontainer',
     '.MessageItemCommentSharecard',
   ];
-
-  // =========================================================
-  // Scoped Supplementary Styles (zero conflict with video.css)
-  // =========================================================
-
-  function injectSupplementaryStyles() {
-    if (document.getElementById('dy-cc-chat-video-style')) return;
-    const style = document.createElement('style');
-    style.id = 'dy-cc-chat-video-style';
-    style.textContent = `
-.dy-cc-watched-badge.is-compact {
-  padding: 2px 5px;
-  font-size: 9.5px;
-}
-.dy-cc-queue-bar.dy-cc-queue-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  pointer-events: none;
-}
-.dy-cc-queue-bar.dy-cc-queue-pills.is-dock-top {
-  gap: 4px;
-  pointer-events: auto;
-}
-.dy-cc-queue-nav-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  height: 28px;
-  padding: 0 3px;
-  border-radius: 999px;
-  background: rgba(16, 18, 28, 0.74);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(14px) saturate(1.4);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  pointer-events: auto;
-  box-sizing: border-box;
-  transition: background 0.16s ease, border-color 0.16s ease, transform 0.2s var(--dy-spring, cubic-bezier(0.22, 1.18, 0.36, 1));
-}
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-nav-pill {
-  height: 26px;
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-.dy-cc-queue-nav-pill:hover {
-  background: rgba(24, 27, 40, 0.88);
-  border-color: rgba(255, 255, 255, 0.22);
-}
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-nav-pill:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.18);
-}
-.dy-cc-queue-nav-pill .dy-cc-queue-btn {
-  height: 22px;
-  padding: 0 6px;
-  gap: 2px;
-  border-radius: 999px;
-  white-space: nowrap;
-  justify-content: center;
-}
-.dy-cc-queue-nav-pill .dy-cc-queue-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14);
-  color: #ffffff;
-}
-.dy-cc-queue-pill {
-  height: 28px;
-  padding: 0 9px;
-  gap: 4px;
-  border-radius: 999px;
-  background: rgba(16, 18, 28, 0.74);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(14px) saturate(1.4);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.88);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-  pointer-events: auto;
-  box-sizing: border-box;
-  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.2s var(--dy-spring, cubic-bezier(0.22, 1.18, 0.36, 1));
-}
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill {
-  height: 26px;
-  padding: 0 8px;
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-.dy-cc-queue-pill.is-dir {
-  padding: 0 8px;
-  justify-content: center;
-  white-space: nowrap;
-}
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill.is-dir {
-  padding: 0 8px;
-}
-.dy-cc-queue-pill:hover:not(:disabled) {
-  background: rgba(24, 27, 40, 0.9);
-  border-color: rgba(255, 255, 255, 0.24);
-  color: #ffffff;
-  transform: translateY(-1px);
-}
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.22);
-  color: #ffffff;
-  transform: none;
-}
-.dy-cc-queue-pill:active:not(:disabled),
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-pill:active:not(:disabled) {
-  transform: scale(0.94);
-}
-.dy-cc-queue-btn.is-on,
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-btn.is-on {
-  background: rgba(254, 44, 85, 0.26);
-  border-color: rgba(254, 44, 85, 0.56);
-  color: #ff99ac;
-  box-shadow: 0 4px 14px rgba(254, 44, 85, 0.22);
-}
-.dy-cc-queue-btn.is-on:hover:not(:disabled),
-.dy-cc-queue-bar.is-dock-top .dy-cc-queue-btn.is-on:hover:not(:disabled) {
-  background: rgba(254, 44, 85, 0.4);
-  border-color: rgba(254, 44, 85, 0.74);
-  color: #ffffff;
-}
-.dy-cc-queue-counter-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.88);
-  font-family: var(--dy-cc-font, sans-serif);
-  font-size: 11px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  height: 22px;
-  padding: 0 5px;
-  border-radius: 999px;
-  cursor: pointer;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-.dy-cc-queue-counter-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
-}
-.dy-cc-queue-counter-btn.is-watched {
-  color: #8bf0b1;
-}
-.dy-cc-forward-sub {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.62);
-  flex-shrink: 0;
-}
-.dy-cc-forward-empty {
-  padding: 10px 8px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: rgba(255, 255, 255, 0.56);
-  text-align: center;
-}
-.dy-cc-forward-fallback-btn {
-  appearance: none;
-  margin-top: 8px;
-  width: 100%;
-  border: 1px solid rgba(254, 44, 85, 0.45);
-  background: rgba(254, 44, 85, 0.2);
-  color: #ff9eb0;
-  font-family: var(--dy-cc-font, sans-serif);
-  font-size: 11.5px;
-  padding: 6px 10px;
-  border-radius: 9px;
-  cursor: pointer;
-}
-.dy-cc-forward-fallback-btn:hover {
-  background: rgba(254, 44, 85, 0.36);
-  color: #ffffff;
-}
-.dy-cc-forward-avatar-fallback {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: rgba(254, 44, 85, 0.24);
-  color: #ff9eb0;
-  font-size: 11px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-`;
-    (document.head || document.documentElement).appendChild(style);
-  }
 
   // =========================================================
   // Generic Helpers & Message Extraction
@@ -259,9 +46,27 @@
     return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
   }
 
-  function isValidAwemeId(val) {
-    if (val === null || val === undefined) return false;
-    return AWEME_ID_RE.test(String(val).trim());
+  const isValidAwemeId = (val) => v2.isValidAwemeId(val);
+
+  // Mouse clicks must not leave focus on our buttons (Douyin's Space/Enter would re-click them)
+  function preventFocusSteal(e) {
+    e.preventDefault();
+  }
+
+  // True when a mutation only added/removed our own injected nodes (badges / chips)
+  function isOwnNodesOnlyMutation(m, ownClass) {
+    const added = m.addedNodes;
+    const removed = m.removedNodes;
+    if (added.length + removed.length === 0) return false;
+    for (let j = 0; j < added.length; j++) {
+      const n = added[j];
+      if (!(n instanceof Element) || !n.classList.contains(ownClass)) return false;
+    }
+    for (let j = 0; j < removed.length; j++) {
+      const n = removed[j];
+      if (!(n instanceof Element) || !n.classList.contains(ownClass)) return false;
+    }
+    return true;
   }
 
   function getFirstUrl(obj) {
@@ -372,6 +177,10 @@
 
   function getActiveConversationMedia() {
     const list = getPrimaryListSafe();
+    // Per-tick memo: heartbeat, reconcile and queue sync all ask within the same task
+    if (list && lastKnownConvSnapshot && lastKnownConvSnapshot.list === list && Date.now() - lastKnownConvSnapshot.ts < 40) {
+      return lastKnownConvSnapshot;
+    }
     if (!list) {
       if (lastKnownConvSnapshot && Date.now() - lastKnownConvSnapshot.ts < 8000) {
         return lastKnownConvSnapshot;
@@ -462,165 +271,40 @@
   // Active Modal, Video, Duration & Comment State Helpers
   // =========================================================
 
+  // All modal / active-video / awemeId / duration / comment-drawer detection is delegated to the
+  // shared v2 runtime (video-prefs.js) so every module agrees on the same active video.
+
   function getModalContainer() {
-    const m = document.querySelector('[data-e2e="modal-video-container"]');
-    if (!m || !m.isConnected) return null;
-    const r = m.getBoundingClientRect();
-    if (r.width < 120 || r.height < 120) return null;
-    return m;
+    return v2.bus.getSnapshot().modalRoot || null;
   }
 
   function isModalOpen() {
     return !!getModalContainer();
   }
 
-  function getModalActiveVideo(modalRoot) {
-    const root = modalRoot || getModalContainer();
-    if (!root) return null;
-    const active = root.querySelector('[data-e2e="feed-active-video"] video');
-    if (active && active.isConnected && !active.closest('.__pre_create_player__, .hideXgVideo')) {
-      const r = active.getBoundingClientRect();
-      if (r.width >= 100 && r.height >= 100) return active;
-    }
-    const list = root.querySelectorAll('video');
-    for (let i = 0; i < list.length; i++) {
-      const v = list[i];
-      if (!v.isConnected || v.closest('.__pre_create_player__, .hideXgVideo')) continue;
-      const r = v.getBoundingClientRect();
-      if (r.width >= 100 && r.height >= 100) return v;
-    }
-    return null;
-  }
-
-  function extractAwemeIdFromModal(modalRoot) {
-    const root = modalRoot || getModalContainer();
-    if (!root) return null;
-
-    const activeSlide = root.querySelector('[data-e2e="feed-active-video"]');
-    if (activeSlide) {
-      const vid = activeSlide.getAttribute('data-e2e-vid');
-      if (isValidAwemeId(vid)) return vid.trim();
-      const clsMatch = (activeSlide.className || '').match(/\bvideo_(\d{12,24})\b/);
-      if (clsMatch && isValidAwemeId(clsMatch[1])) return clsMatch[1];
-      const infoEl = activeSlide.querySelector('[data-e2e="video-info"][data-e2e-aweme-id], [data-aweme-id]');
-      if (infoEl) {
-        const val = infoEl.getAttribute('data-e2e-aweme-id') || infoEl.getAttribute('data-aweme-id');
-        if (isValidAwemeId(val)) return val.trim();
-      }
-      const clarity = activeSlide.querySelector('[class*="playclarity-setting-unique-"]');
-      if (clarity && typeof clarity.className === 'string') {
-        const u = clarity.className.match(/playclarity-setting-unique-(\d{12,24})-/);
-        if (u && isValidAwemeId(u[1])) return u[1];
-      }
-    }
-
-    const fromUrl = v2.extractAwemeIdFromUrl ? v2.extractAwemeIdFromUrl(window.location.href) : null;
-    if (isValidAwemeId(fromUrl)) return fromUrl;
-
-    const modalVideo = getModalActiveVideo(root);
-    if (modalVideo) {
-      const viaV2 = v2.extractAwemeId ? v2.extractAwemeId(modalVideo) : null;
-      if (isValidAwemeId(viaV2)) return viaV2;
-    }
-
-    // Fiber fallback on modal active slide (covers photo albums with hidden video)
-    if (activeSlide && typeof API.getReactFiber === 'function') {
-      try {
-        let f = API.getReactFiber(activeSlide);
-        for (let i = 0; i < 20 && f; i++, f = f.return) {
-          const p = f.memoizedProps;
-          const id = p?.item?.awemeId || p?.slideData?.awemeId || p?.awemeInfo?.awemeId || p?.awemeId;
-          if (isValidAwemeId(id)) return String(id).trim();
-        }
-      } catch (_) {}
-    }
-
-    return null;
-  }
-
-  function getActivePlaybackContext() {
-    const modalRoot = getModalContainer();
-    if (modalRoot) {
-      const video = getModalActiveVideo(modalRoot);
-      const awemeId = extractAwemeIdFromModal(modalRoot);
-      return {
-        isModal: true,
-        modalRoot,
-        video,
-        awemeId,
-        isPhotoAlbum: !video && !!modalRoot.querySelector('.hideXgVideo, [class*="album"], [class*="gallery"], [class*="imageSlider"]'),
-      };
-    }
-
-    const ctx = v2.getActiveVideoContext ? v2.getActiveVideoContext({ preferModal: false }) : null;
-    const video = ctx?.video || null;
-    const awemeId = video && v2.extractAwemeId ? v2.extractAwemeId(video) : null;
+  function getActivePlaybackContext(snapOrOpts) {
+    const snap =
+      snapOrOpts && typeof snapOrOpts === 'object' && 'seq' in snapOrOpts
+        ? snapOrOpts
+        : v2.bus.getSnapshot(snapOrOpts || undefined);
+    const awemeId = isValidAwemeId(snap.awemeId) ? String(snap.awemeId) : null;
     return {
-      isModal: false,
-      modalRoot: null,
-      video,
-      awemeId: isValidAwemeId(awemeId) ? awemeId : null,
-      isPhotoAlbum: false,
+      isModal: !!snap.isModal,
+      modalRoot: snap.modalRoot || null,
+      video: snap.video || null,
+      awemeId,
+      isPhotoAlbum: !!snap.isPhotoAlbum,
     };
   }
 
   function getTrueVideoDuration(videoEl) {
     if (!videoEl) return 0;
-    if (typeof v2.getVideoDuration === 'function') {
-      const d = v2.getVideoDuration(videoEl);
-      if (Number.isFinite(d) && d > 0) return d;
-    }
-    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
-      return videoEl.duration;
-    }
-    try {
-      const wp = window.player;
-      if (wp && Number.isFinite(wp.duration) && wp.duration > 0) {
-        if (!wp.video || wp.video === videoEl || wp.media === videoEl) return wp.duration;
-      }
-    } catch (_) {}
-    if (typeof API.getReactFiber === 'function') {
-      try {
-        const slide = videoEl.closest('[data-e2e="feed-active-video"], [data-e2e="feed-item"]') || videoEl;
-        let f = API.getReactFiber(slide);
-        for (let step = 0; step < 24 && f; step++, f = f.return) {
-          const props = f.memoizedProps;
-          const item = props?.item || props?.slideData || props?.awemeInfo;
-          const videoDurMs = item?.video?.duration;
-          if (Number.isFinite(videoDurMs) && videoDurMs > 0) {
-            return videoDurMs / 1000;
-          }
-          const plainDur = item?.duration;
-          if (Number.isFinite(plainDur) && plainDur > 0) {
-            return plainDur > 1000 ? plainDur / 1000 : plainDur;
-          }
-        }
-      } catch (_) {}
-    }
-    return 0;
+    const d = v2.getVideoDuration(videoEl);
+    return Number.isFinite(d) && d > 0 ? d : 0;
   }
 
   function isCommentDrawerOpen(scopeRoot) {
-    const root = scopeRoot || document;
-    const candidates = root.querySelectorAll('[data-e2e="comment-list"], #merge-all-comment-container, #videoSideCard');
-    for (let i = 0; i < candidates.length; i++) {
-      const el = candidates[i];
-      if (!el.isConnected) continue;
-      // When modal is open, ignore the background feed's side card outside modal
-      if (scopeRoot && !scopeRoot.contains(el)) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) {
-        try {
-          const cs = getComputedStyle(el);
-          if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05) {
-            return true;
-          }
-        } catch (_) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return v2.isCommentDrawerOpen(scopeRoot instanceof Element ? scopeRoot : {});
   }
 
   // =========================================================
@@ -781,11 +465,25 @@
     }
 
     if (removed) {
+      // Un-marking the video that is playing right now: restart its watch time and keep it
+      // from being re-marked on the very next timeupdate.
+      if (
+        activeTrack.key &&
+        ((awemeId && activeTrack.awemeId === awemeId) || (clientId && activeTrack.clientId === clientId))
+      ) {
+        suppressActiveTrackAutoMark();
+      }
       saveWatchedStore();
       scheduleBadgeSync();
       syncDockAndQueueUi();
     }
     return removed;
+  }
+
+  function suppressActiveTrackAutoMark() {
+    activeTrack.marked = false;
+    activeTrack.accumulatedSec = 0;
+    watchedSuppressKey = activeTrack.key;
   }
 
   function toggleWatched(awemeIdOrOpts, maybeClientId) {
@@ -828,8 +526,7 @@
     if (removed > 0) {
       saveWatchedStore();
       if (activeTrack.marked && ((activeTrack.awemeId && convAwemeIds.has(activeTrack.awemeId)) || (activeTrack.clientId && convClientIds.has(activeTrack.clientId)))) {
-        activeTrack.marked = false;
-        activeTrack.accumulatedSec = 0;
+        suppressActiveTrackAutoMark();
       }
       scheduleBadgeSync();
       syncDockAndQueueUi();
@@ -842,8 +539,7 @@
       const count = Object.keys(watchedStore.byAweme).length + Object.keys(watchedStore.byClient).length;
       watchedStore = createEmptyWatchedStore();
       saveWatchedStore();
-      activeTrack.marked = false;
-      activeTrack.accumulatedSec = 0;
+      suppressActiveTrackAutoMark();
       scheduleBadgeSync();
       syncDockAndQueueUi();
       return count;
@@ -962,7 +658,7 @@
   }
 
   // Track last clicked IM card so queue & reply & photo-album tracking stay exact
-  let lastClickedCard = null; // { clientId, awemeId, convId, msgType, ts }
+  let lastClickedCard = null; // { clientId, awemeId, convId, ts }
   let activeQueueClientId = '';
   let pendingTargetSwitch = null; // { clientId, awemeId, ts }
   let lastUserSeekInputTs = 0;
@@ -983,14 +679,21 @@
     imListClickHandler = null;
   }
 
-  function ensureImListAttached() {
-    const list = getPrimaryListSafe();
-    if (list === observedImList) return;
+  function ensureImListAttached(listArg) {
+    const list = listArg && listArg.isConnected ? listArg : getPrimaryListSafe();
+    // Badge observer + scroll handler only while the watched badge is enabled
+    const wantBadges = !!v2.getPref('watchedBadge');
+    if (list === observedImList && !!imListObserver === (wantBadges && !!list)) return;
 
     detachImListObservers();
     if (!list) return;
 
     observedImList = list;
+    attachImListClickHandler(list);
+    if (!wantBadges) {
+      removeBadgesInContainer(list);
+      return;
+    }
     imListObserver = new MutationObserver((mutations) => {
       let relevant = false;
       for (let i = 0; i < mutations.length; i++) {
@@ -1001,26 +704,7 @@
         }
         const t = m.target;
         if (t instanceof Element && t.classList.contains('dy-cc-watched-badge')) continue;
-        const added = m.addedNodes;
-        const removed = m.removedNodes;
-        let onlyOurBadge = added.length + removed.length > 0;
-        for (let j = 0; j < added.length; j++) {
-          const n = added[j];
-          if (!(n instanceof Element) || !n.classList.contains('dy-cc-watched-badge')) {
-            onlyOurBadge = false;
-            break;
-          }
-        }
-        if (onlyOurBadge) {
-          for (let j = 0; j < removed.length; j++) {
-            const n = removed[j];
-            if (!(n instanceof Element) || !n.classList.contains('dy-cc-watched-badge')) {
-              onlyOurBadge = false;
-              break;
-            }
-          }
-        }
-        if (!onlyOurBadge) {
+        if (!isOwnNodesOnlyMutation(m, 'dy-cc-watched-badge')) {
           relevant = true;
           break;
         }
@@ -1038,8 +722,14 @@
 
     imListScrollHandler = () => scheduleBadgeSync(110);
     list.addEventListener('scroll', imListScrollHandler, { passive: true });
+    scheduleBadgeSync(40);
+  }
 
+  // Card click tracking feeds the queue / reply features regardless of the badge pref
+  function attachImListClickHandler(list) {
     imListClickHandler = (e) => {
+      // Primary button only: right-click (context menu) / middle-click must not retarget the queue
+      if (e.button !== 0) return;
       const target = e.target;
       if (!(target instanceof Element)) return;
       if (v2.isInsideCompanionUi && v2.isInsideCompanionUi(target)) return;
@@ -1057,7 +747,6 @@
         clientId: item.clientId,
         awemeId: item.awemeId || '',
         convId: conv.convId,
-        msgType: item.type,
         ts: Date.now(),
       };
       activeQueueClientId = item.clientId;
@@ -1073,8 +762,6 @@
       }, 220);
     };
     list.addEventListener('pointerdown', imListClickHandler, true);
-
-    scheduleBadgeSync(40);
   }
 
   // =========================================================
@@ -1101,17 +788,22 @@
   let autoNextTimer = 0;
   let autoNextTargetKey = '';
   let isSwitchingQueue = false;
+  let watchedSuppressKey = ''; // track key the user explicitly un-marked (no auto re-mark)
+  let lastDurProbeTs = 0;
 
   function resolveMatchedMediaItem(playbackCtx, conv) {
     if (!conv || !conv.mediaChronological.length) return null;
 
     const awemeId = playbackCtx.awemeId;
+    // Without a playback awemeId, a remembered card only counts while an IM modal / album is open
+    // (otherwise a stale click would "match" a video nobody is watching).
+    const clientOnlyOk = !!(playbackCtx.isModal || playbackCtx.isPhotoAlbum);
 
     // 1. Exact clientId match from recent click or queue navigation
     if (activeQueueClientId) {
       const byActive = conv.byClientId.get(activeQueueClientId);
       if (byActive) {
-        if (!awemeId || !byActive.awemeId || byActive.awemeId === awemeId) {
+        if (awemeId ? !byActive.awemeId || byActive.awemeId === awemeId : clientOnlyOk) {
           return byActive;
         }
       }
@@ -1124,7 +816,7 @@
     ) {
       const byClicked = conv.byClientId.get(lastClickedCard.clientId);
       if (byClicked) {
-        if (!awemeId || !byClicked.awemeId || byClicked.awemeId === awemeId) {
+        if (awemeId ? !byClicked.awemeId || byClicked.awemeId === awemeId : clientOnlyOk) {
           return byClicked;
         }
       }
@@ -1142,6 +834,7 @@
   }
 
   function resetActiveTrack(next) {
+    if ((next.key || '') !== watchedSuppressKey) watchedSuppressKey = '';
     activeTrack.video = next.video || null;
     activeTrack.key = next.key || '';
     activeTrack.awemeId = next.awemeId || '';
@@ -1157,8 +850,8 @@
     activeTrack.resolvedAt = performance.now();
   }
 
-  function reconcilePlaybackTracking() {
-    const ctx = getActivePlaybackContext();
+  function reconcilePlaybackTracking(snap) {
+    const ctx = getActivePlaybackContext(snap);
     const conv = getActiveConversationMedia();
     const matched = resolveMatchedMediaItem(ctx, conv);
 
@@ -1166,6 +859,7 @@
       if (activeTrack.key) {
         resetActiveTrack({});
       }
+      syncMediaSubscriptions();
       return null;
     }
 
@@ -1207,6 +901,7 @@
       activeTrack.marked = isWatched(activeTrack.awemeId, activeTrack.clientId);
     }
 
+    syncMediaSubscriptions();
     return matched;
   }
 
@@ -1224,6 +919,7 @@
   function maybeMarkActiveWatched(forceFromEnd = false) {
     if (!v2.getPref('watchedBadge')) return;
     if (activeTrack.marked) return;
+    if (activeTrack.key && activeTrack.key === watchedSuppressKey) return;
     if (!activeTrack.awemeId && !activeTrack.clientId) return;
 
     const threshold = getEffectiveWatchedThreshold(activeTrack.trueDuration);
@@ -1241,8 +937,9 @@
   function onDocumentMediaPlay(e) {
     const v = e.target;
     if (!(v instanceof HTMLVideoElement)) return;
-    reconcilePlaybackTracking();
-    syncDockAndQueueUi();
+    const snap = v2.bus.getSnapshot({ force: true, reason: 'chat-video-play' });
+    reconcilePlaybackTracking(snap);
+    syncDockAndQueueUi(snap);
   }
 
   function onDocumentMediaTimeUpdate(e) {
@@ -1271,10 +968,9 @@
     if (activeTrack.trueDuration <= 0) {
       if (Number.isFinite(v.duration) && v.duration > 0) {
         activeTrack.trueDuration = v.duration;
-      } else if (window.player && Number.isFinite(window.player.duration) && window.player.duration > 0) {
-        if (!window.player.video || window.player.video === v) {
-          activeTrack.trueDuration = window.player.duration;
-        }
+      } else if (now - lastDurProbeTs > 1000) {
+        lastDurProbeTs = now;
+        activeTrack.trueDuration = getTrueVideoDuration(v);
       }
     }
 
@@ -1342,7 +1038,7 @@
     }
   }
 
-  // Photo album (type 77) dwell timer (runs inside 600ms heartbeat when modal is open without playing video)
+  // Photo album (type 77) dwell timer (runs on the shared bus tick when modal is open without playing video)
   function tickPhotoAlbumDwell(dtSec) {
     if (document.hidden) return;
     if (!activeTrack.isModal || activeTrack.marked) return;
@@ -1360,7 +1056,7 @@
   // Feature 2: Friend Video Queue & Auto-Next
   // =========================================================
 
-  function getQueue() {
+  function getQueue(playbackCtxArg) {
     const conv = getActiveConversationMedia();
     const direction = v2.getPref('friendQueueDirection') === 'down' ? 'down' : 'up';
     const items =
@@ -1368,7 +1064,7 @@
         ? conv.mediaChronological.slice().reverse()
         : conv.mediaChronological.slice();
 
-    const playbackCtx = getActivePlaybackContext();
+    const playbackCtx = playbackCtxArg || getActivePlaybackContext();
     const matched = resolveMatchedMediaItem(playbackCtx, conv);
     let currentIndex = -1;
     if (matched) {
@@ -1462,12 +1158,18 @@
 
     autoNextTimer = setTimeout(() => {
       autoNextTimer = 0;
+      // The countdown toast must not outlive the timer (its "取消" would be a no-op)
+      v2.hideHudToast?.('dy-cc-friend-autonext');
       if (autoNextTargetKey !== activeTrack.key) {
         autoNextTargetKey = '';
         return;
       }
       autoNextTargetKey = '';
-      if (!canAutoAdvanceInModal()) return;
+      if (!canAutoAdvanceInModal()) {
+        // Blocked by a transient state (typing, comments, popover): allow a later retry for this video
+        if (autoAdvancedForKey === trackKey) autoAdvancedForKey = '';
+        return;
+      }
       playQueueItem(nextItem, { fromAutoNext: true });
     }, 1150);
   }
@@ -1560,7 +1262,6 @@
         clientId: item.clientId,
         awemeId: item.awemeId || '',
         convId: conv.convId,
-        msgType: item.type,
         ts: Date.now(),
       };
       autoAdvancedForKey = '';
@@ -1570,7 +1271,7 @@
       // Verify switch; one fallback full mouse sequence if needed
       if (item.awemeId && item.awemeId !== prevAweme) {
         await waitMs(380);
-        const afterAweme = getActivePlaybackContext().awemeId;
+        const afterAweme = getActivePlaybackContext({ force: true, reason: 'chat-video-verify' }).awemeId;
         if (afterAweme !== item.awemeId && clickTarget.isConnected) {
           clickTarget.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
           clickTarget.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
@@ -1644,57 +1345,17 @@
   }
 
   function getTopDockElement() {
-    try {
-      const byZone = v2.dock?.getElement?.('top');
-      if (byZone && byZone.isConnected) return byZone;
-    } catch (_) {}
-    const byId = document.getElementById('dy-cc-dock-top');
-    if (byId && byId.isConnected) return byId;
-    try {
-      const btn = document.querySelector('.dy-cc-dock [data-dock-id="chat-quick-forward"]');
-      if (btn) {
-        const host = btn.closest('.dy-cc-dock');
-        if (host && host.isConnected) return host;
-      }
-      const fallback = v2.dock?.getElement?.();
-      if (fallback && fallback.isConnected) return fallback;
-    } catch (_) {}
-    return null;
+    const el = v2.dock.getElement('top');
+    return el && el.isConnected ? el : null;
   }
 
   function findQuickForwardDockButton() {
-    const topDock = getTopDockElement();
-    const inTop = topDock?.querySelector?.('[data-dock-id="chat-quick-forward"]');
-    if (inTop && inTop.isConnected) return inTop;
-    return document.querySelector('.dy-cc-dock [data-dock-id="chat-quick-forward"]') || null;
-  }
-
-  function getForwardDockPlacement() {
-    try {
-      if (typeof v2.dock?.getPlacement === 'function') {
-        const res = v2.dock.getPlacement('chat-quick-forward');
-        if (res === 'top' || res === 'bottom') return res;
-      }
-      const topDock = getTopDockElement();
-      if (topDock && topDock.isConnected) {
-        const r = topDock.getBoundingClientRect();
-        if (r.height > 0) {
-          return r.top + r.height * 0.5 >= (window.innerHeight || 720) * 0.5 ? 'bottom' : 'top';
-        }
-      }
-    } catch (_) {}
-    return 'top';
+    const btn = v2.dock.getButtonElement('chat-quick-forward');
+    return btn && btn.isConnected ? btn : null;
   }
 
   function createSafeIcon(name, size = 12) {
-    try {
-      if (typeof v2.createIcon === 'function') {
-        return v2.createIcon(name, size);
-      }
-    } catch (_) {}
-    const span = document.createElement('span');
-    span.textContent = name === 'prev' ? '◀' : name === 'next' ? '▶' : '';
-    return span;
+    return v2.createIcon(name, size);
   }
 
   // Queue Bar DOM (mounted into v2.dock top-bar slot 'friend-queue')
@@ -1807,7 +1468,10 @@
     });
 
     bar.append(navPill, autoBtn, dirBtn);
-    queueUi = { bar, navPill, prevBtn, counterBtn, nextBtn, autoBtn, dirBtn };
+    for (const btn of [prevBtn, counterBtn, nextBtn, autoBtn, dirBtn]) {
+      btn.addEventListener('mousedown', preventFocusSteal);
+    }
+    queueUi = { bar, prevBtn, counterBtn, nextBtn, autoBtn, dirBtn };
     return queueUi;
   }
 
@@ -2036,7 +1700,6 @@
     const popRect = pop.getBoundingClientRect();
     const popW = Math.round(popRect.width || pop.offsetWidth || 248);
     const popH = Math.round(Math.min(340, popRect.height || pop.offsetHeight || 220));
-    const dockPlacement = getForwardDockPlacement();
     const isComment = forwardPopContext?.source === 'comment';
 
     // Pick a visible connected anchor (fall back to top dock container if button is hidden)
@@ -2065,11 +1728,9 @@
     let openUpward = false;
 
     if (anchorRect) {
-      const isDockAnchor = !isComment && !!(resolvedAnchor && resolvedAnchor.closest?.('.dy-cc-dock'));
       const anchorCenterY = anchorRect.top + anchorRect.height * 0.5;
-      const inLowerHalf = anchorCenterY >= vh * 0.5;
       // Open downward when triggered from top bar / upper half; flip upward when near viewport bottom
-      const preferUp = isDockAnchor ? (inLowerHalf || dockPlacement === 'bottom') : inLowerHalf;
+      const preferUp = anchorCenterY >= vh * 0.5;
 
       // Right-align cleanly with trigger (clamped inside viewport)
       left = Math.round(anchorRect.right - popW);
@@ -2089,10 +1750,6 @@
           top = Math.round(anchorRect.top - popH - 8);
         }
       }
-    } else if (dockPlacement === 'bottom') {
-      openUpward = true;
-      left = Math.round(vw - popW - 24);
-      top = Math.round(vh - popH - 72);
     }
 
     const maxLeft = Math.max(10, vw - popW - 10);
@@ -2135,7 +1792,9 @@
         e.stopPropagation();
         const ctx = forwardPopContext;
         closeForwardPopover();
-        openNativeShareTrigger(ctx);
+        if (!openNativeShareTrigger(ctx) && ctx?.source === 'comment') {
+          v2.showHudToast('评论已刷新，请重新点「快转」', { tone: 'warn', duration: 2200 });
+        }
       });
       empty.appendChild(openNative);
       frag.appendChild(empty);
@@ -2217,10 +1876,12 @@
   function openForwardPopover(anchorEl, opts = {}) {
     if (!v2.getPref('quickForwardEnabled')) return false;
 
+    // Resolve the anchor first so Alt+F (anchorEl=null) toggles the already-open popover closed
+    const resolvedAnchor = anchorEl || findQuickForwardDockButton() || null;
     const sameAnchor =
       isForwardPopoverOpen() &&
       forwardPopContext &&
-      forwardPopContext.anchorEl === anchorEl &&
+      forwardPopContext.anchorEl === resolvedAnchor &&
       forwardPopContext.source === (opts.source || 'video');
     if (sameAnchor) {
       closeForwardPopover();
@@ -2232,7 +1893,7 @@
     forwardPopContext = {
       source: opts.source || 'video',
       shareEl: opts.shareEl || null,
-      anchorEl: anchorEl || findQuickForwardDockButton() || null,
+      anchorEl: resolvedAnchor,
     };
 
     const pop = document.createElement('div');
@@ -2287,15 +1948,7 @@
   }
 
   function isVisiblePopoverElement(p) {
-    if (!p || !p.isConnected) return false;
-    const r = p.getBoundingClientRect();
-    if (r.width <= 120 || r.height <= 120) return false;
-    try {
-      const cs = getComputedStyle(p);
-      return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05;
-    } catch (_) {
-      return true;
-    }
+    return v2.isElementVisible(p, 121);
   }
 
   function isCompanionPopover(el) {
@@ -2312,10 +1965,52 @@
     return false;
   }
 
-  function findVisibleSharePopover() {
+  // Popovers already visible before we trigger share are stale (e.g. left open by an earlier forward)
+  function collectVisibleSharePopovers() {
+    const set = new Set();
+    try {
+      const pops = document.querySelectorAll('[data-inuser], .semi-popover-content, .semi-modal-content, [role="dialog"]');
+      for (let i = 0; i < pops.length; i++) {
+        const p = pops[i];
+        if (!isCompanionPopover(p) && isVisiblePopoverElement(p)) set.add(p);
+      }
+    } catch (_) {}
+    return set;
+  }
+
+  // Blur Douyin's share search box so leftover focus never disables hotkeys via isTypingElement()
+  function releaseNativeShareFocus(popover) {
+    try {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && (!popover || popover.contains(ae)) && typeof ae.blur === 'function') {
+        ae.blur();
+      }
+    } catch (_) {}
+  }
+
+  // Close a hover-opened native share popover with synthetic leave events (never a synthetic
+  // Escape, which Douyin may treat as "close the video modal")
+  function dismissNativeShareHover(triggerEl) {
+    if (!triggerEl || !triggerEl.isConnected) return;
+    const targets = [triggerEl];
+    let cur = triggerEl.firstElementChild;
+    for (let d = 0; d < 3 && cur; d++, cur = cur.firstElementChild) targets.push(cur);
+    for (let i = targets.length - 1; i >= 0; i--) {
+      const t = targets[i];
+      try {
+        t.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+        t.dispatchEvent(new PointerEvent('pointerleave', { bubbles: false, cancelable: false, pointerType: 'mouse' }));
+        t.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true, view: window }));
+        t.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: false, view: window }));
+      } catch (_) {}
+    }
+  }
+
+  function findVisibleSharePopover(exclude) {
     const pops = document.querySelectorAll('[data-inuser]');
     for (let i = pops.length - 1; i >= 0; i--) {
       const p = pops[i];
+      if (exclude && exclude.has(p)) continue;
       if (isCompanionPopover(p)) continue;
       if (isVisiblePopoverElement(p)) return p;
     }
@@ -2324,6 +2019,7 @@
     const fallbacks = document.querySelectorAll('.semi-popover-content, .semi-modal-content, [role="dialog"]');
     for (let i = fallbacks.length - 1; i >= 0; i--) {
       const p = fallbacks[i];
+      if (exclude && exclude.has(p)) continue;
       if (isCompanionPopover(p)) continue;
       if (!isVisiblePopoverElement(p)) continue;
       if (!p.querySelector('input[placeholder*="搜索"]')) continue;
@@ -2369,7 +2065,9 @@
   }
 
   function openNativeShareTrigger(ctx) {
-    if (ctx && ctx.source === 'comment' && ctx.shareEl && ctx.shareEl.isConnected) {
+    if (ctx && ctx.source === 'comment') {
+      // Never fall back to the VIDEO share button for a comment forward (would send the wrong content)
+      if (!ctx.shareEl || !ctx.shareEl.isConnected) return null;
       dispatchHoverOpen(ctx.shareEl);
       const clickTarget = findInnermostShareClickTarget(ctx.shareEl);
       if (clickTarget && clickTarget !== ctx.shareEl) {
@@ -2386,12 +2084,12 @@
     return shareBtn;
   }
 
-  async function waitForSharePopover(triggerEl, isComment, timeoutMs = 2500) {
+  async function waitForSharePopover(triggerEl, isComment, timeoutMs = 2500, exclude = null) {
     const start = performance.now();
     let clickedFallback = false;
 
     while (performance.now() - start < timeoutMs) {
-      const pop = findVisibleSharePopover();
+      const pop = findVisibleSharePopover(exclude);
       if (pop) return pop;
 
       // If hover alone didn't open the video share popover after 950ms, try click fallback once
@@ -2402,7 +2100,7 @@
       }
       await waitMs(80);
     }
-    return findVisibleSharePopover();
+    return findVisibleSharePopover(exclude);
   }
 
   function setReactInputValue(inputEl, val) {
@@ -2567,14 +2265,20 @@
     isForwarding = true;
     try {
       const isComment = opts?.source === 'comment';
+      const stalePopovers = collectVisibleSharePopovers();
       const triggerEl = openNativeShareTrigger(opts);
+      if (!triggerEl && isComment) {
+        v2.showHudToast('评论已刷新，请重新点「快转」', { tone: 'warn', duration: 2400 });
+        return false;
+      }
       if (!triggerEl) {
         v2.showHudToast('未找到当前页面的分享按钮', { tone: 'warn', duration: 2400 });
         return false;
       }
 
-      const popover = await waitForSharePopover(triggerEl, isComment, 2500);
+      const popover = await waitForSharePopover(triggerEl, isComment, 2500, stalePopovers);
       if (!popover) {
+        dismissNativeShareHover(triggerEl);
         v2.showHudToast(`未能自动打开分享面板，请手动分享给 ${targetName}`, {
           tone: 'warn',
           duration: 2800,
@@ -2610,6 +2314,8 @@
       // SAFETY: Click ONLY when uniquely matched to exact target friend name!
       if (matches.length === 1 && matches[0].sendBtn && matches[0].sendBtn.isConnected) {
         matches[0].sendBtn.click();
+        releaseNativeShareFocus(popover);
+        dismissNativeShareHover(triggerEl);
         v2.recordRecentFriend?.({
           convId: friend.convId,
           name: targetName,
@@ -2623,7 +2329,9 @@
         return true;
       }
 
-      // Ambiguous or not found -> keep native popover open (with search pre-filled) so user clicks manually
+      // Ambiguous or not found -> keep native popover open (with search pre-filled) so user clicks manually,
+      // but release focus from its search box so hotkeys keep working
+      releaseNativeShareFocus(popover);
       v2.showHudToast(
         matches.length > 1
           ? `找到多个同名好友「${targetName}」，请在分享面板手动点击发送`
@@ -2644,7 +2352,6 @@
   let observedCommentList = null;
   let commentListObserver = null;
   let commentScrollHost = null;
-  let lastCommentSweepTs = 0;
 
   function isSkippedCommentSubtree(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -2784,7 +2491,6 @@
     const r = root.getBoundingClientRect();
     if (r.width <= 120 || r.height <= 120) return;
 
-    lastCommentSweepTs = performance.now();
     const shareBtns = findAllCommentNativeShareBtns(root);
     for (let i = 0; i < shareBtns.length; i++) {
       const shareBtn = shareBtns[i];
@@ -2806,6 +2512,7 @@
       chip.textContent = '快转';
       chip.title = '选择好友快速转发这条评论';
       chip.__dyShareEl = shareBtn;
+      chip.addEventListener('mousedown', preventFocusSteal);
       chip.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2857,55 +2564,23 @@
     observedCommentList = null;
   }
 
-  function ensureCommentListObserver() {
+  function ensureCommentListObserver(snapArg) {
     if (!v2.getPref('quickForwardEnabled')) {
       detachCommentObserver();
       removeAllCommentForwardChips();
       return;
     }
 
-    const modalRoot = getModalContainer();
-    const lists = (modalRoot || document).querySelectorAll('[data-e2e="comment-list"]');
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    let visibleList = null;
-    let fallbackList = null;
-    for (let i = 0; i < lists.length; i++) {
-      const el = lists[i];
-      if (!el.isConnected) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 120 || r.height <= 120) continue;
-      try {
-        const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      } catch (_) {}
-      if (!fallbackList) fallbackList = el;
-      if (r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
-        visibleList = el;
-        break;
-      }
-    }
-    visibleList = visibleList || fallbackList;
-
-    if (visibleList === observedCommentList) {
-      if (visibleList) {
-        const nextHost = findScrollableCommentContainer(visibleList);
-        if (nextHost && nextHost !== commentScrollHost) {
-          if (commentScrollHost) {
-            commentScrollHost.removeEventListener('scroll', onCommentListScroll, true);
-          }
-          commentScrollHost = nextHost;
-          commentScrollHost.addEventListener('scroll', onCommentListScroll, { passive: true, capture: true });
-        }
-        if (performance.now() - lastCommentSweepTs >= 1500) {
-          scheduleCommentChipScan();
-        }
-      }
-      return;
-    }
+    // Shared bus probe: modal-scoped when a modal is open, otherwise excludes modal lists
+    const snap = snapArg && 'seq' in snapArg ? snapArg : v2.bus.getSnapshot();
+    const visibleList = snap.commentList || null;
+    if (visibleList === observedCommentList && (!visibleList || visibleList.isConnected)) return;
     detachCommentObserver();
     if (!visibleList) return;
+    attachCommentListObserver(visibleList);
+  }
 
+  function attachCommentListObserver(visibleList) {
     observedCommentList = visibleList;
     commentScrollHost = findScrollableCommentContainer(visibleList);
     if (commentScrollHost) {
@@ -2914,26 +2589,7 @@
     commentListObserver = new MutationObserver((mutations) => {
       let relevant = false;
       for (let i = 0; i < mutations.length; i++) {
-        const added = mutations[i].addedNodes;
-        const removed = mutations[i].removedNodes;
-        let onlyOurChip = added.length + removed.length > 0;
-        for (let j = 0; j < added.length; j++) {
-          const n = added[j];
-          if (!(n instanceof Element) || !n.classList.contains('dy-cc-comment-forward-btn')) {
-            onlyOurChip = false;
-            break;
-          }
-        }
-        if (onlyOurChip) {
-          for (let j = 0; j < removed.length; j++) {
-            const n = removed[j];
-            if (!(n instanceof Element) || !n.classList.contains('dy-cc-comment-forward-btn')) {
-              onlyOurChip = false;
-              break;
-            }
-          }
-        }
-        if (!onlyOurChip) {
+        if (!isOwnNodesOnlyMutation(mutations[i], 'dy-cc-comment-forward-btn')) {
           relevant = true;
           break;
         }
@@ -3005,10 +2661,10 @@
     ensureForwardContextMenuBound();
   }
 
-  function syncDockAndQueueUi() {
+  function syncDockAndQueueUi(snap) {
     ensureForwardContextMenuBound();
-    const q = getQueue();
-    const playbackCtx = getActivePlaybackContext();
+    const playbackCtx = getActivePlaybackContext(snap);
+    const q = getQueue(playbackCtx);
     const hasVideoOrModal = !!(playbackCtx.video || playbackCtx.isModal);
 
     // 1. Feature 2 Queue Slot (Top Bar, zone: 'top')
@@ -3020,7 +2676,7 @@
     if (showQueue) {
       const ui = ensureQueueBarUi();
       const posText = q.currentIndex >= 0 ? `${q.currentIndex + 1}/${q.total}` : `—/${q.total}`;
-      const unreadPart = q.unwatchedCount > 0 ? ` · 未看 ${q.unwatchedCount}` : ' · 已看完';
+      const unreadPart = !v2.getPref('watchedBadge') ? '' : q.unwatchedCount > 0 ? ` · 未看 ${q.unwatchedCount}` : ' · 已看完';
       const counterText = `好友视频 ${posText}${unreadPart}`;
       const curWatched = !!(q.currentItem && isWatched(q.currentItem.awemeId, q.currentItem.clientId));
       const unreadSummary =
@@ -3133,35 +2789,43 @@
     }
 
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (v2.isTypingElement && v2.isTypingElement()) return;
     if (v2.isSettingsOpen && v2.isSettingsOpen()) return;
 
+    // Physical keys: macOS Option+R / Option+F produce '®' / 'ƒ' in e.key
+    const code = e.code || '';
     const key = e.key;
+    const isR = code === 'KeyR' || key === 'r' || key === 'R';
+    const isF = code === 'KeyF' || key === 'f' || key === 'F';
     if (key === 'ArrowUp' || key === 'ArrowDown') {
       if (!v2.getPref('friendQueueEnabled')) return;
       const q = getQueue();
       if (!q.total || (!q.isModal && q.currentIndex < 0)) return;
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat || isSwitchingQueue) return;
       if (key === 'ArrowUp') playPrev();
       else playNext();
       return;
     }
 
-    if (key === 'r' || key === 'R') {
+    if (isR) {
       if (!v2.getPref('quickReplyCurrent')) return;
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
       replyCurrent();
       return;
     }
 
-    if (key === 'f' || key === 'F') {
+    if (isF) {
       if (!v2.getPref('quickForwardEnabled')) return;
       const ctx = getActivePlaybackContext();
       if (!ctx.video && !ctx.isModal) return;
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
       openForwardPopover(null, { source: 'video' });
     }
   }
@@ -3187,53 +2851,101 @@
   // Lifecycle & Low-Overhead Heartbeat
   // =========================================================
 
-  let heartbeatTimer = 0;
-  let lastHeartbeatTs = performance.now();
+  // Driven by the shared v2.bus (single hidden-aware 1s heartbeat + transition events) instead of
+  // a private 600ms setInterval; one cached snapshot is threaded through each tick.
   let lastPinnedScanTs = 0;
   let lastSeenAwemeId = '';
   let lastSeenConvId = '';
   let lastSeenModalOpen = false;
+  let lastHandledSnapSeq = -1;
 
-  function heartbeatTick() {
+  // `timeupdate` / `ended` are demand-attached: only while an IM-shared video is matched AND
+  // watched-tracking or friend auto-next is enabled (zero media-event work on the normal feed).
+  let unsubTimeUpdate = null;
+  let unsubEnded = null;
+
+  function syncMediaSubscriptions() {
+    const want =
+      !!activeTrack.key &&
+      !!activeTrack.video &&
+      (!!v2.getPref('watchedBadge') ||
+        (!!v2.getPref('friendQueueEnabled') && !!v2.getPref('friendQueueAutoNext')));
+    if (want && !unsubTimeUpdate) {
+      unsubTimeUpdate = v2.bus.onMedia('timeupdate', (_v, e) => onDocumentMediaTimeUpdate(e));
+      unsubEnded = v2.bus.onMedia('ended', (_v, e) => onDocumentMediaEnded(e));
+    } else if (!want && unsubTimeUpdate) {
+      unsubTimeUpdate();
+      unsubTimeUpdate = null;
+      if (unsubEnded) unsubEnded();
+      unsubEnded = null;
+    }
+  }
+
+  // Comment-drawer probing in the bus only runs while someone listens, so subscribe only when
+  // quick-forward (comment chips) is enabled.
+  let unsubCommentDrawer = null;
+
+  function syncCommentDrawerSubscription() {
+    const want = !!v2.getPref('quickForwardEnabled');
+    if (want && !unsubCommentDrawer) {
+      unsubCommentDrawer = v2.bus.onCommentDrawerChange((snap) => ensureCommentListObserver(snap));
+      ensureCommentListObserver();
+    } else if (!want && unsubCommentDrawer) {
+      unsubCommentDrawer();
+      unsubCommentDrawer = null;
+    }
+    if (!want) {
+      closeForwardPopover();
+      removeAllCommentForwardChips();
+      detachCommentObserver();
+    }
+  }
+
+  function heartbeatTick(snap, meta) {
+    if (!snap || document.hidden) return;
+    if (snap.seq === lastHandledSnapSeq && !(meta && meta.dtSec > 0)) return;
+    lastHandledSnapSeq = snap.seq;
+    const dtSec = Math.max(0, Math.min(1.5, Number(meta && meta.dtSec) || 0));
+
+    ensureImListAttached(snap.imList);
+    if (observedCommentList && !observedCommentList.isConnected) {
+      ensureCommentListObserver(snap);
+    }
+
     const now = performance.now();
-    const dtSec = Math.max(0, Math.min(1.5, (now - lastHeartbeatTs) / 1000));
-    lastHeartbeatTs = now;
-
-    if (document.hidden) return;
-
-    ensureImListAttached();
-    ensureCommentListObserver();
-
     if (now - lastPinnedScanTs > 3000 && document.querySelector('[data-e2e="conversation-item"]')) {
       lastPinnedScanTs = now;
       scanDouyinPinnedFriends();
     }
 
-    const ctx = getActivePlaybackContext();
+    const ctx = getActivePlaybackContext(snap);
     const conv = getActiveConversationMedia();
+    const awemeKey = ctx.awemeId || '';
 
-    if (ctx.awemeId !== lastSeenAwemeId || conv.convId !== lastSeenConvId || ctx.isModal !== lastSeenModalOpen) {
-      if (isForwardPopoverOpen() && ctx.awemeId !== lastSeenAwemeId) {
+    if (awemeKey !== lastSeenAwemeId || conv.convId !== lastSeenConvId || ctx.isModal !== lastSeenModalOpen) {
+      if (isForwardPopoverOpen() && awemeKey !== lastSeenAwemeId) {
         closeForwardPopover();
       }
-      lastSeenAwemeId = ctx.awemeId || '';
+      lastSeenAwemeId = awemeKey;
       lastSeenConvId = conv.convId || '';
       lastSeenModalOpen = ctx.isModal;
       scheduleBadgeSync(60);
     }
 
-    reconcilePlaybackTracking();
+    reconcilePlaybackTracking(snap);
     tickPhotoAlbumDwell(dtSec);
-    syncDockAndQueueUi();
+    syncDockAndQueueUi(snap);
+  }
+
+  // Immediate reaction to active-video / modal transitions between 1s ticks
+  function onPlaybackSnapshotChange(snap) {
+    heartbeatTick(snap, { dtSec: 0 });
   }
 
   function init() {
-    injectSupplementaryStyles();
     registerDockControls();
 
-    document.addEventListener('play', onDocumentMediaPlay, true);
-    document.addEventListener('timeupdate', onDocumentMediaTimeUpdate, true);
-    document.addEventListener('ended', onDocumentMediaEnded, true);
+    v2.bus.onMedia('play', (_v, e) => onDocumentMediaPlay(e));
     window.addEventListener('keydown', onGlobalKeyDown, true);
     document.addEventListener('pointerdown', onGlobalPointerDown, true);
 
@@ -3247,7 +2959,15 @@
 
     v2.onPrefChange((_prefs, changedKeys) => {
       if (changedKeys.includes('watchedBadge')) {
+        ensureImListAttached();
         refreshBadges();
+      }
+      if (
+        changedKeys.includes('watchedBadge') ||
+        changedKeys.includes('friendQueueEnabled') ||
+        changedKeys.includes('friendQueueAutoNext')
+      ) {
+        syncMediaSubscriptions();
       }
       if (
         changedKeys.includes('friendQueueEnabled') ||
@@ -3256,21 +2976,14 @@
         changedKeys.includes('quickReplyCurrent') ||
         changedKeys.includes('quickForwardEnabled') ||
         changedKeys.includes('pinnedFriends') ||
-        changedKeys.includes('showTopBar') ||
-        changedKeys.includes('dockPosition')
+        changedKeys.includes('showTopBar')
       ) {
         if (!v2.getPref('friendQueueAutoNext') || !v2.getPref('friendQueueEnabled')) {
           cancelPendingAutoNext();
         }
-        if (!v2.getPref('quickForwardEnabled')) {
-          closeForwardPopover();
-          removeAllCommentForwardChips();
-          detachCommentObserver();
-        } else {
-          ensureCommentListObserver();
-        }
+        syncCommentDrawerSubscription();
         if (isForwardPopoverOpen()) {
-          if (changedKeys.includes('showTopBar') || changedKeys.includes('dockPosition')) {
+          if (changedKeys.includes('showTopBar')) {
             closeForwardPopover();
           } else {
             renderForwardPopoverContent();
@@ -3287,13 +3000,20 @@
       syncDockAndQueueUi();
     });
 
-    ensureImListAttached();
-    ensureCommentListObserver();
+    const snap = v2.bus.getSnapshot({ force: true, reason: 'chat-video-init' });
+    ensureImListAttached(snap.imList);
+    syncCommentDrawerSubscription();
     scanDouyinPinnedFriends();
-    reconcilePlaybackTracking();
-    syncDockAndQueueUi();
+    reconcilePlaybackTracking(snap);
+    syncDockAndQueueUi(snap);
 
-    heartbeatTimer = setInterval(heartbeatTick, 600);
+    v2.bus.onTick(heartbeatTick);
+    v2.bus.onActiveVideoChange(onPlaybackSnapshotChange);
+    v2.bus.onModalChange(onPlaybackSnapshotChange);
+    v2.bus.onImListChange((s) => {
+      ensureImListAttached(s.imList);
+      scheduleBadgeSync(60);
+    });
   }
 
   // =========================================================
