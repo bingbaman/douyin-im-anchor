@@ -2286,21 +2286,50 @@
     return null;
   }
 
+  function isVisiblePopoverElement(p) {
+    if (!p || !p.isConnected) return false;
+    const r = p.getBoundingClientRect();
+    if (r.width <= 120 || r.height <= 120) return false;
+    try {
+      const cs = getComputedStyle(p);
+      return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function isCompanionPopover(el) {
+    if (!el) return false;
+    if (v2.isInsideCompanionUi && v2.isInsideCompanionUi(el)) return true;
+    let cur = el;
+    for (let d = 0; d < 4 && cur && cur !== document.body; d++, cur = cur.parentElement) {
+      if (cur.classList) {
+        for (let k = 0; k < cur.classList.length; k++) {
+          if (cur.classList[k].startsWith('dy-cc-')) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function findVisibleSharePopover() {
     const pops = document.querySelectorAll('[data-inuser]');
     for (let i = pops.length - 1; i >= 0; i--) {
       const p = pops[i];
-      if (!p.isConnected) continue;
-      const r = p.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) {
-        try {
-          const cs = getComputedStyle(p);
-          if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05) {
-            return p;
-          }
-        } catch (_) {
-          return p;
-        }
+      if (isCompanionPopover(p)) continue;
+      if (isVisiblePopoverElement(p)) return p;
+    }
+
+    // Safe fallback if Douyin renders a comment share popover via Semi without [data-inuser]
+    const fallbacks = document.querySelectorAll('.semi-popover-content, .semi-modal-content, [role="dialog"]');
+    for (let i = fallbacks.length - 1; i >= 0; i--) {
+      const p = fallbacks[i];
+      if (isCompanionPopover(p)) continue;
+      if (!isVisiblePopoverElement(p)) continue;
+      if (!p.querySelector('input[placeholder*="搜索"]')) continue;
+      if (!p.querySelector('img')) continue;
+      if (collectShareActionLeaves(p).length > 0) {
+        return p;
       }
     }
     return null;
@@ -2309,7 +2338,10 @@
   function dispatchHoverOpen(el) {
     if (!el) return;
     const targets = [el];
-    if (el.firstElementChild) targets.push(el.firstElementChild);
+    let cur = el.firstElementChild;
+    for (let d = 0; d < 3 && cur; d++, cur = cur.firstElementChild) {
+      targets.push(cur);
+    }
     for (let i = 0; i < targets.length; i++) {
       const t = targets[i];
       t.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, cancelable: true, pointerType: 'mouse' }));
@@ -2319,10 +2351,33 @@
     }
   }
 
+  function findInnermostShareClickTarget(shareEl) {
+    if (!shareEl) return null;
+    if (shareEl.childElementCount === 0) return shareEl;
+    const walker = document.createTreeWalker(shareEl, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode();
+    while (node) {
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag !== 'SVG' && tag !== 'PATH') {
+        if (node.childElementCount === 0 && normalizeText(node.textContent) === '分享') {
+          return node;
+        }
+      }
+      node = walker.nextNode();
+    }
+    return shareEl;
+  }
+
   function openNativeShareTrigger(ctx) {
     if (ctx && ctx.source === 'comment' && ctx.shareEl && ctx.shareEl.isConnected) {
       dispatchHoverOpen(ctx.shareEl);
-      ctx.shareEl.click();
+      const clickTarget = findInnermostShareClickTarget(ctx.shareEl);
+      if (clickTarget && clickTarget !== ctx.shareEl) {
+        dispatchHoverOpen(clickTarget);
+        clickTarget.click();
+      } else {
+        ctx.shareEl.click();
+      }
       return ctx.shareEl;
     }
     const shareBtn = findActiveVideoShareButton();
@@ -2584,40 +2639,134 @@
     }
   }
 
-  // Feature 5b: Subtle "快转" chip next to [data-e2e="comment-item"] native "分享" action
+  // Feature 5b: Subtle "快转" chip next to every comment & nested reply native "分享" action
   let commentScanTimer = 0;
   let observedCommentList = null;
   let commentListObserver = null;
+  let commentScrollHost = null;
+  let lastCommentSweepTs = 0;
 
-  function findCommentNativeShareBtn(commentItem) {
-    const walker = document.createTreeWalker(commentItem, NodeFilter.SHOW_ELEMENT);
-    let node = walker.nextNode();
-    let preferred = null;
-    let fallback = null;
-    while (node) {
-      if (node.classList.contains('dy-cc-comment-forward-btn')) {
-        node = walker.nextNode();
-        continue;
+  function isSkippedCommentSubtree(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (
+      el.classList.contains('dy-cc-comment-forward-btn') ||
+      el.hasAttribute('data-inuser') ||
+      el.classList.contains('comment-input-inner-container')
+    ) {
+      return true;
+    }
+    if (v2.isInsideCompanionUi && v2.isInsideCompanionUi(el)) return true;
+    return false;
+  }
+
+  function isShareTextLeaf(node) {
+    if (!node) return false;
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'SVG' || tag === 'PATH' || tag === 'INPUT' || tag === 'TEXTAREA') {
+      return false;
+    }
+    if (normalizeText(node.textContent) !== '分享') return false;
+    if (node.childElementCount === 0) return true;
+    // Also accept a compact button containing only <svg> + direct text node "分享"
+    for (let c = node.firstElementChild; c; c = c.nextElementSibling) {
+      if ((c.tagName || '').toUpperCase() !== 'SVG') return false;
+    }
+    return true;
+  }
+
+  function hasAlignedReplyInBar(bar, shareRect) {
+    const walker = document.createTreeWalker(bar, NodeFilter.SHOW_ELEMENT);
+    let cur = walker.nextNode();
+    while (cur) {
+      const tag = (cur.tagName || '').toUpperCase();
+      if (tag !== 'SVG' && tag !== 'PATH') {
+        if (normalizeText(cur.textContent) === '回复') {
+          let hasSameChild = false;
+          for (let c = cur.firstElementChild; c; c = c.nextElementSibling) {
+            if (normalizeText(c.textContent) === '回复') {
+              hasSameChild = true;
+              break;
+            }
+          }
+          if (!hasSameChild) {
+            const rr = cur.getBoundingClientRect();
+            if (rr.width > 0 && rr.height > 0 && shareRect.bottom > rr.top + 1 && shareRect.top < rr.bottom - 1) {
+              return true;
+            }
+          }
+        }
       }
-      if (node.childElementCount === 0 && normalizeText(node.textContent) === '分享') {
-        const bar = node.parentElement?.parentElement || node.parentElement;
-        const barText = bar ? normalizeText(bar.textContent) : '';
-        if (bar && (barText.includes('回复') || bar.querySelector('svg'))) {
-          preferred = node;
-        } else {
-          fallback = node;
+      cur = walker.nextNode();
+    }
+    return false;
+  }
+
+  function findCommentActionBarForShareLeaf(node, listRoot, shareRect) {
+    let cur = node.parentElement;
+    for (let d = 1; d <= 4 && cur && cur !== listRoot && cur !== document.body; d++, cur = cur.parentElement) {
+      if (cur.matches('[data-e2e="comment-item"]')) break;
+      const br = cur.getBoundingClientRect();
+      if (br.width <= 0 || br.height <= 0 || br.height > 72) continue;
+      const barText = normalizeText(cur.textContent);
+      if (!barText.includes('回复')) continue;
+      if (!cur.querySelector('svg')) continue;
+      if (hasAlignedReplyInBar(cur, shareRect)) {
+        return cur;
+      }
+    }
+    return null;
+  }
+
+  function findAllCommentNativeShareBtns(listRoot) {
+    if (!listRoot || !listRoot.isConnected) return [];
+    const results = [];
+    const seen = new Set();
+
+    const walker = document.createTreeWalker(listRoot, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(n) {
+        if (isSkippedCommentSubtree(n)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let node = walker.nextNode();
+    while (node) {
+      if (isShareTextLeaf(node)) {
+        const nr = node.getBoundingClientRect();
+        if (nr.width > 0 && nr.height > 0) {
+          let visible = true;
+          try {
+            const cs = getComputedStyle(node);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.05) {
+              visible = false;
+            }
+          } catch (_) {}
+
+          if (visible) {
+            const bar = findCommentActionBarForShareLeaf(node, listRoot, nr);
+            if (bar) {
+              // Climb from text leaf to its direct clickable "分享" wrapper inside the action bar
+              let shareBtn = node;
+              while (
+                shareBtn.parentElement &&
+                shareBtn.parentElement !== bar &&
+                shareBtn.parentElement !== listRoot &&
+                normalizeText(shareBtn.parentElement.textContent) === '分享'
+              ) {
+                shareBtn = shareBtn.parentElement;
+              }
+              if (!seen.has(shareBtn)) {
+                seen.add(shareBtn);
+                results.push(shareBtn);
+              }
+            }
+          }
         }
       }
       node = walker.nextNode();
     }
-    const chosen = preferred || fallback;
-    if (!chosen) return null;
-    // Prefer the direct action-bar button wrapper if chosen is a text span inside an action div
-    const parent = chosen.parentElement;
-    if (parent && parent !== commentItem && normalizeText(parent.textContent) === '分享') {
-      return parent;
-    }
-    return chosen;
+
+    return results;
   }
 
   function removeAllCommentForwardChips() {
@@ -2635,25 +2784,35 @@
     const r = root.getBoundingClientRect();
     if (r.width <= 120 || r.height <= 120) return;
 
-    const items = root.querySelectorAll('[data-e2e="comment-item"]');
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item.querySelector('.dy-cc-comment-forward-btn')) continue;
-      const shareBtn = findCommentNativeShareBtn(item);
-      if (!shareBtn || !shareBtn.parentElement) continue;
+    lastCommentSweepTs = performance.now();
+    const shareBtns = findAllCommentNativeShareBtns(root);
+    for (let i = 0; i < shareBtns.length; i++) {
+      const shareBtn = shareBtns[i];
+      const parent = shareBtn.parentElement;
+      if (!parent) continue;
+
+      const next = shareBtn.nextElementSibling;
+      const existingChip =
+        (next && next.classList.contains('dy-cc-comment-forward-btn') ? next : null) ||
+        parent.querySelector(':scope > .dy-cc-comment-forward-btn');
+      if (existingChip) {
+        if (existingChip.__dyShareEl === shareBtn) continue;
+        existingChip.remove();
+      }
 
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'dy-cc-comment-forward-btn';
       chip.textContent = '快转';
       chip.title = '选择好友快速转发这条评论';
+      chip.__dyShareEl = shareBtn;
       chip.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         openForwardPopover(chip, { source: 'comment', shareEl: shareBtn });
       });
 
-      shareBtn.parentElement.insertBefore(chip, shareBtn.nextSibling);
+      parent.insertBefore(chip, shareBtn.nextSibling);
     }
   }
 
@@ -2665,10 +2824,35 @@
     }, 120);
   }
 
+  function onCommentListScroll() {
+    scheduleCommentChipScan();
+  }
+
+  function findScrollableCommentContainer(listEl) {
+    let cur = listEl;
+    for (let d = 0; d < 6 && cur && cur !== document.body && cur !== document.documentElement; d++, cur = cur.parentElement) {
+      try {
+        const oy = getComputedStyle(cur).overflowY;
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+          return cur;
+        }
+      } catch (_) {}
+    }
+    return listEl;
+  }
+
   function detachCommentObserver() {
     if (commentListObserver) {
       commentListObserver.disconnect();
       commentListObserver = null;
+    }
+    if (commentScrollHost) {
+      commentScrollHost.removeEventListener('scroll', onCommentListScroll, true);
+      commentScrollHost = null;
+    }
+    if (commentScanTimer) {
+      clearTimeout(commentScanTimer);
+      commentScanTimer = 0;
     }
     observedCommentList = null;
   }
@@ -2682,22 +2866,51 @@
 
     const modalRoot = getModalContainer();
     const lists = (modalRoot || document).querySelectorAll('[data-e2e="comment-list"]');
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
     let visibleList = null;
+    let fallbackList = null;
     for (let i = 0; i < lists.length; i++) {
       const el = lists[i];
       if (!el.isConnected) continue;
       const r = el.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) {
+      if (r.width <= 120 || r.height <= 120) continue;
+      try {
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      } catch (_) {}
+      if (!fallbackList) fallbackList = el;
+      if (r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
         visibleList = el;
         break;
       }
     }
+    visibleList = visibleList || fallbackList;
 
-    if (visibleList === observedCommentList) return;
+    if (visibleList === observedCommentList) {
+      if (visibleList) {
+        const nextHost = findScrollableCommentContainer(visibleList);
+        if (nextHost && nextHost !== commentScrollHost) {
+          if (commentScrollHost) {
+            commentScrollHost.removeEventListener('scroll', onCommentListScroll, true);
+          }
+          commentScrollHost = nextHost;
+          commentScrollHost.addEventListener('scroll', onCommentListScroll, { passive: true, capture: true });
+        }
+        if (performance.now() - lastCommentSweepTs >= 1500) {
+          scheduleCommentChipScan();
+        }
+      }
+      return;
+    }
     detachCommentObserver();
     if (!visibleList) return;
 
     observedCommentList = visibleList;
+    commentScrollHost = findScrollableCommentContainer(visibleList);
+    if (commentScrollHost) {
+      commentScrollHost.addEventListener('scroll', onCommentListScroll, { passive: true, capture: true });
+    }
     commentListObserver = new MutationObserver((mutations) => {
       let relevant = false;
       for (let i = 0; i < mutations.length; i++) {

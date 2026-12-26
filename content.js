@@ -1478,7 +1478,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '2.1.0',
+    version: '2.1.1',
     getSettings: () => ({ ...settings }),
     getStore: () => ({ ...anchorStore }),
     getPrimaryList: getPrimaryMessageList,

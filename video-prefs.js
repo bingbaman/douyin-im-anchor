@@ -2733,7 +2733,7 @@
   // =========================================================
 
   const v2 = {
-    version: '2.1.0',
+    version: '2.1.1',
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,
 
