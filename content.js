@@ -1053,7 +1053,7 @@
           }
         }
 
-        if (!silent) this.updateReturnButtonLabel('翻找历史锚点中…');
+        if (!silent) this.updateReturnButtonLabel('定位中');
         if (anchor.distFromBottom > 0) {
           this.withBypass(() => {
             rawSetScrollTop(list, scrollTopForDist(list, anchor.distFromBottom));
@@ -1193,7 +1193,7 @@
       const returnIcon = createSvgIcon('return');
       const returnLabel = document.createElement('span');
       returnLabel.className = 'dy-im-anchor-return-label';
-      returnLabel.textContent = '回到上次位置';
+      returnLabel.textContent = '回上次';
       const returnSub = document.createElement('span');
       returnSub.className = 'dy-im-anchor-return-sub';
       returnMain.append(returnIcon, returnLabel, returnSub);
@@ -1377,8 +1377,10 @@
       }
 
       if (anchor && !this.isRestoring) {
-        const nextLabel = isPinned ? '回到钉住锚点' : '回到上次位置';
-        const nextSub = anchor.preview ? `· ${anchor.preview}` : '';
+        const nextLabel = isPinned ? '回锚点' : '回上次';
+        const nextSub = anchor.preview
+          ? `${isPinned ? '钉住锚点' : '回到上次'} · ${anchor.preview}`
+          : (isPinned ? '回到钉住锚点' : '回到上次位置');
         if (cache.returnLabel !== nextLabel) {
           cache.returnLabel = nextLabel;
           this.ui.returnLabel.textContent = nextLabel;
@@ -1804,7 +1806,7 @@
   }
 
   window.__DY_IM_ANCHOR_V1__ = {
-    version: '2.3.1',
+    version: '2.3.2',
     getSettings: () => ({ ...settings }),
     getStore: () => {
       syncAnchorStoreScope();

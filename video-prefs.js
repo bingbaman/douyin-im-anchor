@@ -4475,7 +4475,7 @@
   // =========================================================
 
   const v2 = {
-    version: '2.3.1',
+    version: '2.3.2',
     IS_MAC,
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,

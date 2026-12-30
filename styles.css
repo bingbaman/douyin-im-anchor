@@ -88,39 +88,80 @@
 
 .dy-im-anchor-return-wrap {
   position: absolute;
-  left: auto;
-  right: 10px;
-  bottom: 10px;
-  transform: translateY(10px) scale(0.94);
-  z-index: 95;
-  display: inline-flex;
+  left: 0;
+  right: auto;
+  bottom: 24px;
+  transform: translateX(-100%);
+  z-index: 94;
+  box-sizing: border-box;
+  width: 28px;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  max-width: calc(100% - 20px);
-  border-radius: 999px;
-  background: rgba(26, 28, 42, 0.92);
+  padding: 7px 0 4px;
+  gap: 3px;
+  border-radius: 0 11px 11px 0;
+  background: rgba(20, 22, 34, 0.80);
   border: 1px solid rgba(254, 44, 85, 0.48);
+  border-left: none;
   backdrop-filter: none;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+  box-shadow: 3px 6px 18px rgba(0, 0, 0, 0.42), inset -1px 0 0 rgba(255, 255, 255, 0.06);
+  overflow: visible;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   contain: layout style;
-  transition: opacity 0.24s var(--dy-expo), transform 0.32s var(--dy-spring), visibility 0s linear 0.26s;
+  transition: opacity 0.22s var(--dy-expo), transform 0.28s var(--dy-spring), background 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, visibility 0s linear 0.24s;
   user-select: none;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
+.dy-im-anchor-return-wrap::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  background: inherit;
+  border-top: inherit;
+  border-bottom: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
 .dy-im-anchor-return-wrap.is-visible {
-  opacity: 1;
+  opacity: 0.72;
   visibility: visible;
-  backdrop-filter: blur(12px);
-  transform: translateY(0) scale(1);
+  transform: translateX(0);
   pointer-events: auto;
-  transition: opacity 0.24s var(--dy-expo), transform 0.32s var(--dy-spring), visibility 0s linear 0s;
+  transition: opacity 0.22s var(--dy-expo), transform 0.28s var(--dy-spring), background 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, visibility 0s linear 0s;
+}
+
+.dy-im-anchor-return-wrap.is-visible:hover,
+.dy-im-anchor-return-wrap.is-visible:focus-within {
+  opacity: 1;
+  background: rgba(24, 26, 40, 0.96);
+  border-color: rgba(254, 44, 85, 0.78);
+  backdrop-filter: blur(12px);
+  transform: translateX(2px);
+  box-shadow: 4px 8px 22px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(254, 44, 85, 0.18);
+}
+
+.dy-im-anchor-return-wrap.is-visible:hover::before,
+.dy-im-anchor-return-wrap.is-visible:focus-within::before {
+  opacity: 1;
 }
 
 .dy-im-anchor-return-wrap.is-pinned {
-  border-color: rgba(255, 196, 61, 0.55);
+  border-color: rgba(255, 196, 61, 0.58);
+}
+
+.dy-im-anchor-return-wrap.is-pinned.is-visible:hover,
+.dy-im-anchor-return-wrap.is-pinned.is-visible:focus-within {
+  border-color: rgba(255, 196, 61, 0.88);
+  box-shadow: 4px 8px 22px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 196, 61, 0.22);
 }
 
 .dy-im-anchor-return-main {
@@ -128,65 +169,116 @@
   border: none;
   background: transparent;
   color: #ffffff;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1.2;
-  padding: 6px 6px 6px 10px;
+  line-height: 1;
+  width: 100%;
+  padding: 1px 0 5px;
   cursor: pointer;
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  max-width: 196px;
-  white-space: nowrap;
-  overflow: hidden;
+  justify-content: center;
+  gap: 5px;
+  max-width: none;
+  overflow: visible;
 }
 
 .dy-im-anchor-return-main svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
+  color: #ff6b86;
 }
 
-.dy-im-anchor-return-main:hover {
+.dy-im-anchor-return-wrap.is-pinned .dy-im-anchor-return-main svg {
+  color: #ffd666;
+}
+
+.dy-im-anchor-return-main:hover .dy-im-anchor-return-label {
   color: #ff8ca1;
 }
 
-.dy-im-anchor-return-wrap.is-pinned .dy-im-anchor-return-main:hover {
+.dy-im-anchor-return-wrap.is-pinned .dy-im-anchor-return-main:hover .dy-im-anchor-return-label {
   color: #ffe399;
 }
 
 .dy-im-anchor-return-label {
-  flex-shrink: 0;
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 2px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.92);
   white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.15s ease;
 }
 
 .dy-im-anchor-return-sub {
-  color: rgba(255, 255, 255, 0.62);
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-6px) scale(0.96);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(20, 22, 34, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11.5px;
   font-weight: 400;
-  font-size: 11px;
+  line-height: 1.25;
+  max-width: 185px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 68px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.18s ease, transform 0.24s var(--dy-spring), visibility 0s linear 0.18s;
+}
+
+.dy-im-anchor-return-wrap.is-visible:hover .dy-im-anchor-return-sub:not(:empty),
+.dy-im-anchor-return-wrap.is-visible:focus-within .dy-im-anchor-return-sub:not(:empty) {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) translateX(0) scale(1);
+  transition: opacity 0.18s ease, transform 0.24s var(--dy-spring), visibility 0s linear 0s;
 }
 
 .dy-im-anchor-return-close {
+  position: relative;
   appearance: none;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.45);
-  width: 24px;
-  height: 24px;
-  margin-right: 4px;
+  color: rgba(255, 255, 255, 0.48);
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  padding: 0;
   border-radius: 50%;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1;
   flex-shrink: 0;
   transition: background 0.15s ease, color 0.15s ease;
+}
+
+.dy-im-anchor-return-close::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 14px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  pointer-events: none;
 }
 
 .dy-im-anchor-return-close:hover {
@@ -1469,6 +1561,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .dy-im-anchor-return-wrap,
+  .dy-im-anchor-return-sub,
   .dy-im-float-win,
   .dy-im-float-row,
   .dy-im-float-ctx,

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "抖音聊天伴侣",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "抖音网页版私信防跳底与独立悬浮窗，支持好友视频已看标记、队列连播、一键引用回复、纯净截帧、快转常用好友及刷片增强。",
   "icons": {
     "16": "icons/icon16.png",
