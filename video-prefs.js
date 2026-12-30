@@ -2771,8 +2771,13 @@
     if (targetVideo && targetVideo.isConnected) {
       const r = targetVideo.getBoundingClientRect();
       if (r.width >= 160 && r.height >= 120) {
-        const cx = Math.max(90, Math.min(window.innerWidth - 90, r.left + r.width * 0.5));
-        const top = Math.max(Math.max(66, topBarBottom), Math.min(window.innerHeight - 60, r.top + 56));
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
+        const rightPanelLeft = findRightSidePanelLeft(r, vw, vh);
+        const effRight = rightPanelLeft < Infinity ? Math.min(r.right, rightPanelLeft - 8) : r.right;
+        const effWidth = Math.max(160, effRight - r.left);
+        const cx = Math.max(90, Math.min(vw - 90, r.left + effWidth * 0.5));
+        const top = Math.max(Math.max(66, topBarBottom), Math.min(vh - 60, r.top + 56));
         el.style.left = `${Math.round(cx)}px`;
         el.style.top = `${Math.round(top)}px`;
       } else {
@@ -3263,6 +3268,35 @@
     }
   }
 
+  function findRightSidePanelLeft(stageRect, vw, vh) {
+    let minLeft = Infinity;
+    try {
+      const panels = document.querySelectorAll(
+        '[data-e2e="im-dialog"], .StackLayoutpagespageRoot, [data-e2e="comment-list"], #videoSideCard'
+      );
+      for (let i = 0; i < panels.length; i++) {
+        const el = panels[i];
+        if (!el || !el.isConnected) continue;
+        if (isInsideCompanionUi(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 180 || r.height < 200) continue;
+        if (r.left < stageRect.left + 160 || r.left >= stageRect.right || r.left >= vw) continue;
+        if (r.bottom <= stageRect.top || r.top >= stageRect.bottom || r.bottom <= 0 || r.top >= vh) continue;
+        try {
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+            continue;
+          }
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.05) {
+            continue;
+          }
+        } catch (_) {}
+        if (r.left < minLeft) minLeft = r.left;
+      }
+    } catch (_) {}
+    return minLeft;
+  }
+
   function findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight = 44) {
     if (!scopeEl || !scopeEl.isConnected) return Infinity;
     let minLeft = Infinity;
@@ -3382,6 +3416,22 @@
       : isClearScreenActiveInScope(scopeEl) ||
         (outerScopeEl && outerScopeEl !== scopeEl && isClearScreenActiveInScope(outerScopeEl));
 
+    // Reserve visible right-docked IM / comment sidebars overlapping the right edge of stageRect
+    const rightPanelLeft = findRightSidePanelLeft(stageRect, vw, vh);
+    const effectiveRight = rightPanelLeft < Infinity ? Math.min(stageRect.right, rightPanelLeft - 8) : stageRect.right;
+    const effectiveWidth = Math.max(180, effectiveRight - stageRect.left);
+    const visStageRect =
+      rightPanelLeft < Infinity
+        ? {
+            left: stageRect.left,
+            top: stageRect.top,
+            right: effectiveRight,
+            bottom: stageRect.bottom,
+            width: effectiveWidth,
+            height: stageRect.height,
+          }
+        : stageRect;
+
     // Pre-compute Top Bar geometry (using ResizeObserver-cached width, read before any writes)
     const showTop = !!(dockTopEl && dockTopEl.isConnected && !dockTopUserHidden && currentPrefs.showTopBar && dockTopVisibleCount > 0);
     let topMaxW = 0;
@@ -3390,27 +3440,29 @@
     let topBottomForToast = 0;
     if (showTop) {
       // Inside modal, reserve >= 64px on top-left so #dy-cc-dock-top NEVER covers the modal's × close button
-      const minTopLeft = isModal ? Math.max(Math.round(stageRect.left + 64), 64) : 12;
+      const minTopLeft = isModal ? Math.max(Math.round(visStageRect.left + 64), 64) : 12;
+      const stageRightLimit =
+        isModal || rightPanelLeft < Infinity
+          ? Math.min(vw - 12, Math.round(visStageRect.right - 12))
+          : vw - 12;
       if (isModal) {
-        const rightBound = Math.min(vw - 12, Math.round(stageRect.right - 12));
-        const availW = rightBound - minTopLeft;
+        const availW = stageRightLimit - minTopLeft;
         topMaxW = Math.max(160, Math.min(vw - minTopLeft - 12, availW > 0 ? availW : vw - minTopLeft - 12));
       } else {
-        topMaxW = Math.max(220, Math.min(vw - 24, Math.round(stageRect.width - 24)));
+        topMaxW = Math.max(220, Math.min(vw - 24, Math.round(visStageRect.width - 24)));
       }
       const rawDockW = dockTopMeasuredW || (dockTopEl.classList.contains('is-hidden') ? 160 : dockTopEl.offsetWidth) || 160;
       const effDockW = Math.min(rawDockW, topMaxW);
-      const cx = stageRect.left + stageRect.width * 0.5;
-      const stageRightLimit = isModal ? Math.min(vw - 12, Math.round(stageRect.right - 12)) : vw - 12;
+      const cx = visStageRect.left + visStageRect.width * 0.5;
       const maxTopLeft = Math.max(minTopLeft, Math.min(vw - effDockW - 12, stageRightLimit - effDockW));
       topLeft = Math.round(Math.max(minTopLeft, Math.min(maxTopLeft, cx - effDockW * 0.5)));
-      topTop = Math.round(Math.max(isModal ? 14 : 66, Math.min(vh - 54, stageRect.top + 12)));
+      topTop = Math.round(Math.max(isModal ? 14 : 66, Math.min(vh - 54, visStageRect.top + 12)));
       topBottomForToast = topTop + (dockTopMeasuredH || 34);
     }
 
     // Pre-compute Bottom-Right Pills geometry (all DOM reads done before any style writes)
     const showBottom = !!(dockBottomEl && dockBottomEl.isConnected && !dockBottomUserHidden && currentPrefs.showBottomPills && dockBottomVisibleCount > 0);
-    const isCompactBottom = stageRect.width < 560;
+    const isCompactBottom = visStageRect.width < 560;
     let cssBottom = 0;
     let cssRight = 0;
     let bottomMaxW = 0;
@@ -3418,18 +3470,18 @@
       const controlsRect =
         findPlayerControlsRect(scopeEl, stageRect, vh) ||
         (outerScopeEl && outerScopeEl !== scopeEl ? findPlayerControlsRect(outerScopeEl, stageRect, vh) : null);
-      const rawBottomY = controlsRect ? controlsRect.top - 10 : stageRect.bottom - 58;
-      const minBottomY = Math.max(52, stageRect.top + 44);
+      const rawBottomY = controlsRect ? controlsRect.top - 10 : visStageRect.bottom - 58;
+      const minBottomY = Math.max(52, visStageRect.top + 44);
       const bottomAnchorY = Math.max(minBottomY, Math.min(vh - 14, rawBottomY));
-      const visLeft = Math.max(8, stageRect.left);
+      const visLeft = Math.max(8, visStageRect.left);
       cssBottom = Math.max(12, Math.round(vh - bottomAnchorY));
 
       const bandHeight = Math.max(44, (dockBottomMeasuredH || 28) + 14);
-      let rightEdge = Math.min(vw - 14, stageRect.right - 16);
+      let rightEdge = Math.min(vw - 14, visStageRect.right - 16);
       const actionColLeft = Math.min(
-        findRightActionColumnLeft(scopeEl, stageRect, bottomAnchorY, bandHeight),
+        findRightActionColumnLeft(scopeEl, visStageRect, bottomAnchorY, bandHeight),
         outerScopeEl && outerScopeEl !== scopeEl
-          ? findRightActionColumnLeft(outerScopeEl, stageRect, bottomAnchorY, bandHeight)
+          ? findRightActionColumnLeft(outerScopeEl, visStageRect, bottomAnchorY, bandHeight)
           : Infinity
       );
       if (actionColLeft < Infinity) {
@@ -3437,11 +3489,11 @@
       }
       rightEdge = Math.max(visLeft + 120, rightEdge);
 
-      let maxWidth = Math.max(140, Math.min(stageRect.width - 32, rightEdge - stageRect.left - 16));
+      let maxWidth = Math.max(140, Math.min(visStageRect.width - 32, rightEdge - visStageRect.left - 16));
       const captionRight =
-        findLeftCaptionRight(scopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight) ||
+        findLeftCaptionRight(scopeEl, visStageRect, bottomAnchorY, rightEdge, bandHeight) ||
         (outerScopeEl && outerScopeEl !== scopeEl
-          ? findLeftCaptionRight(outerScopeEl, stageRect, bottomAnchorY, rightEdge, bandHeight)
+          ? findLeftCaptionRight(outerScopeEl, visStageRect, bottomAnchorY, rightEdge, bandHeight)
           : 0);
       if (captionRight > 0) {
         maxWidth = Math.max(140, Math.min(maxWidth, rightEdge - captionRight - 14));
@@ -3691,6 +3743,12 @@
     });
     bus.onModalChange((snap) => {
       repositionDock(snap);
+    });
+    bus.onImListChange(() => {
+      scheduleDockReposition();
+    });
+    bus.onCommentDrawerChange(() => {
+      scheduleDockReposition();
     });
     bus.onDomMutation(() => {
       if (isAnyCleanUiEnabled(currentPrefs)) scheduleCleanUiScan(false);
@@ -4417,7 +4475,7 @@
   // =========================================================
 
   const v2 = {
-    version: '2.3.0',
+    version: '2.3.1',
     IS_MAC,
     PREFS_STORAGE_KEY,
     DEFAULT_PREFS,

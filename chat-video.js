@@ -1701,7 +1701,10 @@
     return typeof convId === 'string' && convId.length > 0 && convId !== 'default' && !convId.startsWith('name:');
   }
 
-  function scanDouyinPinnedFriends() {
+  let lastDiscoveredPinnedSig = '';
+  let chatVideoReady = false;
+
+  function scanDouyinPinnedFriends(opts = {}) {
     const items = document.querySelectorAll('[data-e2e="conversation-item"]');
     if (!items.length) return discoveredDouyinPinned;
 
@@ -1734,6 +1737,14 @@
 
     if (found.length > 0 || document.querySelector('[data-e2e="im-dialog"] [data-e2e="conversation-item"]')) {
       discoveredDouyinPinned = found;
+      const sig = found.map((f) => `${f.convId}\0${f.name}`).join('\n');
+      if (sig !== lastDiscoveredPinnedSig) {
+        lastDiscoveredPinnedSig = sig;
+        if (!opts.silent && chatVideoReady) {
+          syncAllCommentForwardChipLabels(getDefaultPinnedForwardFriend({ skipScan: true }));
+          syncDockAndQueueUi();
+        }
+      }
     }
     return discoveredDouyinPinned;
   }
@@ -1814,11 +1825,24 @@
     return out;
   }
 
-  function getSingleQuickPinnedFriend() {
+  function shortFriendName(name, maxLen = 4) {
+    return truncateText(name, maxLen);
+  }
+
+  function getDefaultPinnedForwardFriend(opts = {}) {
     const userPinned = v2.getPinnedFriends ? v2.getPinnedFriends() : [];
-    if (userPinned.length === 1) return userPinned[0];
-    if (userPinned.length > 1) return null;
-    if (discoveredDouyinPinned.length === 1) return discoveredDouyinPinned[0];
+    if (userPinned.length > 0 && userPinned[0] && userPinned[0].name) {
+      return userPinned[0];
+    }
+    const list = opts.skipScan ? discoveredDouyinPinned : scanDouyinPinnedFriends({ silent: true });
+    if (Array.isArray(list)) {
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        if (f && f.name && (f.isDouyinPinned === true || f.isPinned === true)) {
+          return f;
+        }
+      }
+    }
     return null;
   }
 
@@ -2111,6 +2135,7 @@
           e.stopPropagation();
           v2.togglePinFriend({ convId: f.convId, name: f.name, avatar: f.avatar });
           renderForwardPopoverContent();
+          syncAllCommentForwardChipLabels();
           syncDockAndQueueUi();
         });
         row.appendChild(pinBtn);
@@ -2790,6 +2815,34 @@
     for (let i = 0; i < chips.length; i++) chips[i].remove();
   }
 
+  function applyCommentForwardChipLabel(chip, defaultPinned) {
+    if (!chip) return;
+    const nextLabel = defaultPinned
+      ? `快转·${shortFriendName(defaultPinned.name, 4)}`
+      : '快转';
+    const nextTitle = defaultPinned
+      ? `左键一键快转给 ${defaultPinned.name} · 右键切换好友`
+      : '选择好友快转评论（在列表点 ★ 置顶后即可一键直发）';
+    const nextTarget = defaultPinned ? defaultPinned.name : '';
+    if (chip.textContent !== nextLabel) chip.textContent = nextLabel;
+    if (chip.title !== nextTitle) chip.title = nextTitle;
+    if ((chip.dataset.defaultTarget || '') !== nextTarget) {
+      if (nextTarget) chip.dataset.defaultTarget = nextTarget;
+      else delete chip.dataset.defaultTarget;
+    }
+  }
+
+  function syncAllCommentForwardChipLabels(defaultPinnedArg) {
+    const chips = document.querySelectorAll('.dy-cc-comment-forward-btn');
+    if (!chips.length) return;
+    const defaultPinned = defaultPinnedArg !== undefined
+      ? defaultPinnedArg
+      : getDefaultPinnedForwardFriend();
+    for (let i = 0; i < chips.length; i++) {
+      applyCommentForwardChipLabel(chips[i], defaultPinned);
+    }
+  }
+
   function injectCommentForwardChips(listRoot) {
     pendingCommentChipRefresh = false;
     if (!v2.getPref('quickForwardEnabled')) {
@@ -2808,6 +2861,7 @@
 
     const shareBtns = findAllCommentNativeShareBtns(root);
     const activeShareSet = new Set(shareBtns);
+    const defaultPinned = getDefaultPinnedForwardFriend();
 
     // Clean up any orphan chips whose adjacent native "分享" button is missing or hidden
     const existingChips = root.querySelectorAll('.dy-cc-comment-forward-btn');
@@ -2834,18 +2888,32 @@
         (next && next.classList.contains('dy-cc-comment-forward-btn') ? next : null) ||
         parent.querySelector(':scope > .dy-cc-comment-forward-btn');
       if (existingChip) {
-        if (existingChip.__dyShareEl === shareBtn) continue;
+        if (existingChip.__dyShareEl === shareBtn) {
+          applyCommentForwardChipLabel(existingChip, defaultPinned);
+          continue;
+        }
         existingChip.remove();
       }
 
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'dy-cc-comment-forward-btn';
-      chip.textContent = '快转';
-      chip.title = '选择好友快速转发这条评论';
+      applyCommentForwardChipLabel(chip, defaultPinned);
       chip.__dyShareEl = shareBtn;
       chip.addEventListener('mousedown', preventFocusSteal);
       chip.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = getDefaultPinnedForwardFriend();
+        if (target) {
+          if (isForwardPopoverOpen()) closeForwardPopover();
+          const commentFingerprint = computeCommentFingerprint(shareBtn);
+          forwardToFriend(target, { source: 'comment', shareEl: shareBtn, commentFingerprint });
+        } else {
+          openForwardPopover(chip, { source: 'comment', shareEl: shareBtn });
+        }
+      });
+      chip.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         e.stopPropagation();
         openForwardPopover(chip, { source: 'comment', shareEl: shareBtn });
@@ -3018,9 +3086,10 @@
       zone: 'top',
       hidden: true,
       onClick: (e) => {
-        const single = getSingleQuickPinnedFriend();
-        if (single) {
-          forwardToFriend(single, { source: 'video' });
+        const defaultPinned = getDefaultPinnedForwardFriend();
+        if (defaultPinned) {
+          if (isForwardPopoverOpen()) closeForwardPopover();
+          forwardToFriend(defaultPinned, { source: 'video' });
         } else {
           openForwardPopover(e?.currentTarget || null, { source: 'video' });
         }
@@ -3118,10 +3187,10 @@
 
     // 3. Feature 5 Quick Forward Button (Top Bar, zone: 'top')
     const forwardHidden = !(!!v2.getPref('quickForwardEnabled') && hasVideoOrModal);
-    const singlePinned = !forwardHidden ? getSingleQuickPinnedFriend() : null;
-    const forwardLabel = singlePinned ? `快转给 ${truncateText(singlePinned.name, 6)}` : '快转';
-    const forwardTitle = singlePinned
-      ? `左键快转给 ${singlePinned.name} · 右键或 ${ALT_KEY_LABEL}F 选择其他好友`
+    const defaultPinned = !forwardHidden ? getDefaultPinnedForwardFriend() : null;
+    const forwardLabel = defaultPinned ? `快转给 ${shortFriendName(defaultPinned.name, 6)}` : '快转';
+    const forwardTitle = defaultPinned
+      ? `左键快转给 ${defaultPinned.name} · 右键或 ${ALT_KEY_LABEL}F 选择其他好友`
       : `快转当前视频给置顶/常聊好友 (${ALT_KEY_LABEL}F)`;
 
     if (
@@ -3422,6 +3491,9 @@
             renderForwardPopoverContent();
           }
         }
+        if (changedKeys.includes('pinnedFriends') || changedKeys.includes('quickForwardEnabled')) {
+          syncAllCommentForwardChipLabels();
+        }
         syncDockAndQueueUi();
       }
     });
@@ -3430,6 +3502,7 @@
       if (isForwardPopoverOpen()) {
         renderForwardPopoverContent();
       }
+      syncAllCommentForwardChipLabels();
       syncDockAndQueueUi();
     });
 
@@ -3438,9 +3511,10 @@
     }
 
     const snap = v2.bus.getSnapshot({ force: true, reason: 'chat-video-init' });
+    chatVideoReady = true;
     ensureImListAttached(snap.imList);
     syncCommentDrawerSubscription();
-    scanDouyinPinnedFriends();
+    scanDouyinPinnedFriends({ silent: true });
     reconcilePlaybackTracking(snap);
     syncDockAndQueueUi(snap);
 
